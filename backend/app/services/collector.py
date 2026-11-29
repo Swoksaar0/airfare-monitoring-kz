@@ -1,9 +1,22 @@
-from datetime import datetime, date, timedelta, timezone
-import random
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+import hashlib
+import json
+import math
+from typing import Optional
 import httpx
 from sqlalchemy.orm import Session
+
 from app.config import settings
-from app.models import Route, PriceSnapshot, PriceAlert
+from app.models import CollectionRun, PriceAlert, PriceSnapshot, Route, utcnow_naive
+from app.services.providers.serpapi_flights import fetch_serpapi_google_flights_quotes
+from app.services.schedule_plan import (
+    ANCHOR_ROUTE_PAIRS,
+    build_fixed_cohort_dates,
+    build_month_keys,
+)
+
+TRAVELPAYOUTS_PRICES_URL = "https://api.travelpayouts.com/aviasales/v3/prices_for_dates"
 
 DEFAULT_KZ_ROUTES = [
     ("ALA", "Алматы", "NQZ", "Астана"),
@@ -43,108 +56,613 @@ def seed_initial_routes(db: Session) -> int:
     return added
 
 
-def normalize_and_validate_quote(raw_item: dict, target_date: date) -> dict:
-    now = datetime.now(timezone.utc).replace(tzinfo=None)
-    found_at_str = raw_item.get("found_at")
-    if found_at_str:
-        source_found_at = datetime.fromisoformat(str(found_at_str).replace("Z", "+00:00")).replace(tzinfo=None)
-    else:
-        source_found_at = now - timedelta(hours=random.randint(1, 20))
+def _parse_utc_naive(value: str) -> datetime:
+    text = str(value).strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    dt = datetime.fromisoformat(text)
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
 
-    age_hours = (now - source_found_at).total_seconds() / 3600.0
-    is_fresh = age_hours <= settings.CACHE_FRESHNESS_HOURS
+
+def _validate_price_kzt(raw_price: object) -> float:
+    if raw_price is None or isinstance(raw_price, bool):
+        raise ValueError("Invalid quote price: missing or boolean")
+    try:
+        numeric = float(raw_price)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid quote price: {raw_price}") from exc
+    if not math.isfinite(numeric) or numeric <= 0 or numeric > 10_000_000:
+        raise ValueError(f"Out-of-range or non-finite quote price: {raw_price}")
+    try:
+        quantized = Decimal(str(numeric)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    except InvalidOperation as exc:
+        raise ValueError(f"Invalid decimal quote price: {raw_price}") from exc
+    if quantized <= 0:
+        raise ValueError("Quote price must be strictly positive")
+    return float(quantized)
+
+
+def _clean_optional_str(value: object, upper: bool = False, max_len: Optional[int] = None) -> Optional[str]:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    if upper:
+        text = text.upper()
+    if max_len is not None:
+        text = text[:max_len]
+    return text
+
+
+def normalize_and_validate_quote(raw_item: dict, target_date: date) -> dict:
+    if raw_item.get("is_synthetic"):
+        raise ValueError("Synthetic quotes are not allowed in real observation normalization")
+
+    price_kzt = _validate_price_kzt(raw_item.get("price"))
+    currency = str(raw_item.get("currency") or "KZT").strip().upper()
+    if currency != "KZT":
+        raise ValueError(f"Unsupported currency: {currency}")
+
+    now = utcnow_naive()
+    found_at_raw = raw_item.get("found_at")
+    if found_at_raw not in (None, ""):
+        source_found_at: Optional[datetime] = _parse_utc_naive(str(found_at_raw))
+        age_seconds = (now - source_found_at).total_seconds()
+        if age_seconds < -5:
+            is_fresh = False
+        else:
+            is_fresh = (age_seconds / 3600.0) <= settings.CACHE_FRESHNESS_HOURS
+    else:
+        source_found_at = None
+        window = raw_item.get("provider_fresh_window_hours")
+        is_fresh = bool(window is not None and float(window) <= settings.CACHE_FRESHNESS_HOURS)
+
+    flight_dep_raw = raw_item.get("flight_departure_at")
+    flight_departure_at: Optional[datetime] = (
+        _parse_utc_naive(str(flight_dep_raw)) if flight_dep_raw not in (None, "") else None
+    )
+
+    transfers = int(raw_item.get("transfers") or 0)
+    if transfers < 0:
+        raise ValueError(f"Invalid negative transfers: {transfers}")
+
     days_before = max((target_date - now.date()).days, 0)
 
     return {
         "departure_date": target_date,
-        "price_kzt": round(float(raw_item["price"]), 2),
-        "airline_code": str(raw_item.get("airline", "KC")).upper(),
-        "flight_number": str(raw_item.get("flight_number", "101")),
-        "transfers": int(raw_item.get("transfers", 0)),
+        "price_kzt": price_kzt,
+        "currency": currency,
+        "airline_code": _clean_optional_str(raw_item.get("airline"), upper=True, max_len=10),
+        "flight_number": _clean_optional_str(raw_item.get("flight_number"), max_len=20),
+        "transfers": transfers,
+        "provider": _clean_optional_str(raw_item.get("provider"), max_len=40) or "travelpayouts",
         "source_found_at": source_found_at,
+        "flight_departure_at": flight_departure_at,
         "collected_at": now,
+        "last_seen_at": now,
+        "seen_count": 1,
         "is_fresh": is_fresh,
+        "is_cached": bool(raw_item.get("is_cached", True)),
+        "is_demo": False,
         "days_before_departure": days_before,
+        "raw_payload_sha256": _clean_optional_str(raw_item.get("raw_payload_sha256"), max_len=64),
+    }
+
+
+def _travelpayouts_item_to_raw_quote(item: dict, origin: str, destination: str, currency: str) -> Optional[dict]:
+    if not isinstance(item, dict) or "price" not in item:
+        return None
+    item_origin = item.get("origin")
+    if item_origin and str(item_origin).upper() != origin.upper():
+        return None
+    item_dest = item.get("destination")
+    if item_dest and str(item_dest).upper() != destination.upper():
+        return None
+
+    return {
+        "price": item["price"],
+        "currency": currency,
+        "airline": item.get("airline"),
+        "flight_number": item.get("flight_number"),
+        "transfers": item.get("transfers", 0),
+        "found_at": item.get("found_at"),
+        "flight_departure_at": item.get("departure_at"),
+        "provider": "travelpayouts",
+        "provider_fresh_window_hours": 48,
+        "is_cached": True,
+        "is_synthetic": False,
+        "raw_payload_sha256": hashlib.sha256(
+            json.dumps(item, sort_keys=True, default=str).encode("utf-8")
+        ).hexdigest(),
     }
 
 
 def fetch_route_price_from_api(origin: str, destination: str, dep_date: date) -> dict:
-    if settings.TRAVELPAYOUTS_TOKEN:
-        url = "https://api.travelpayouts.com/aviasales/v3/prices_for_dates"
-        params = {
-            "origin": origin,
-            "destination": destination,
-            "departure_at": dep_date.strftime("%Y-%m-%d"),
-            "currency": "kzt",
-            "one_way": "true",
-            "direct": "false",
-            "limit": 1,
-            "token": settings.TRAVELPAYOUTS_TOKEN,
+    """Fetch a single route/date offer from Travelpayouts without inventing fallback quotes."""
+    if not settings.TRAVELPAYOUTS_TOKEN:
+        return {
+            "status": "skipped_no_token",
+            "provider": "travelpayouts",
+            "is_synthetic": False,
+            "error": "TRAVELPAYOUTS_TOKEN is not configured",
         }
-        try:
-            with httpx.Client(timeout=10.0) as client:
-                resp = client.get(url, params=params)
-                resp.raise_for_status()
-                data = resp.json().get("data", [])
-                if data:
-                    item = data[0]
-                    return {
-                        "price": item["price"],
-                        "airline": item.get("airline", "KC"),
-                        "flight_number": str(item.get("flight_number", "")),
-                        "transfers": item.get("transfers", 0),
-                        "found_at": item.get("departure_at"),
-                    }
-        except Exception:
-            pass
 
-    base_prices = {
-        ("ALA", "NQZ"): 24500,
-        ("NQZ", "ALA"): 24000,
-        ("ALA", "CIT"): 16500,
-        ("ALA", "SCO"): 38000,
-        ("ALA", "GUW"): 36000,
+    params = {
+        "origin": origin,
+        "destination": destination,
+        "departure_at": dep_date.strftime("%Y-%m-%d"),
+        "currency": "kzt",
+        "market": settings.TRAVELPAYOUTS_MARKET,
+        "one_way": "true",
+        "direct": "true" if settings.TRAVELPAYOUTS_DIRECT_ONLY else "false",
+        "limit": 1,
+        "token": settings.TRAVELPAYOUTS_TOKEN,
     }
-    base = base_prices.get((origin, destination), 28000)
-    simulated_price = base + random.randint(-4000, 7500)
+    try:
+        with httpx.Client(timeout=10.0) as client:
+            resp = client.get(TRAVELPAYOUTS_PRICES_URL, params=params)
+            resp.raise_for_status()
+            payload = resp.json()
+    except Exception as exc:
+        return {
+            "status": "provider_error",
+            "provider": "travelpayouts",
+            "is_synthetic": False,
+            "error": str(exc),
+        }
+
+    data = payload.get("data") or []
+    if not data:
+        return {
+            "status": "no_offer",
+            "provider": "travelpayouts",
+            "is_synthetic": False,
+        }
+
+    currency = str(payload.get("currency") or "kzt").upper()
+    quote = _travelpayouts_item_to_raw_quote(data[0], origin, destination, currency)
+    if quote is None:
+        return {
+            "status": "invalid_payload",
+            "provider": "travelpayouts",
+            "is_synthetic": False,
+            "error": "Mismatched route or missing price in provider response",
+        }
+    quote["status"] = "ok"
+    return quote
+
+
+def fetch_travelpayouts_month_quotes(
+    origin: str,
+    destination: str,
+    month_yyyy_mm: str,
+    today: Optional[date] = None,
+    client: Optional[httpx.Client] = None,
+) -> dict:
+    """Fetch daily lowest cached quotes for a full calendar month in one API call."""
+    if not settings.TRAVELPAYOUTS_TOKEN:
+        return {
+            "status": "skipped_no_token",
+            "provider": "travelpayouts",
+            "quotes": [],
+            "is_synthetic": False,
+        }
+
+    ref_today = today or date.today()
+    params = {
+        "origin": origin,
+        "destination": destination,
+        "departure_at": month_yyyy_mm,
+        "currency": "kzt",
+        "market": settings.TRAVELPAYOUTS_MARKET,
+        "one_way": "true",
+        "direct": "true" if settings.TRAVELPAYOUTS_DIRECT_ONLY else "false",
+        "limit": 31,
+        "token": settings.TRAVELPAYOUTS_TOKEN,
+    }
+    try:
+        if client is not None:
+            resp = client.get(TRAVELPAYOUTS_PRICES_URL, params=params)
+        else:
+            with httpx.Client(timeout=15.0) as local_client:
+                resp = local_client.get(TRAVELPAYOUTS_PRICES_URL, params=params)
+        resp.raise_for_status()
+        payload = resp.json()
+    except Exception as exc:
+        return {
+            "status": "provider_error",
+            "provider": "travelpayouts",
+            "quotes": [],
+            "error": str(exc),
+            "is_synthetic": False,
+        }
+
+    data = payload.get("data") or []
+    if not data:
+        return {
+            "status": "no_offer",
+            "provider": "travelpayouts",
+            "quotes": [],
+            "is_synthetic": False,
+        }
+
+    currency = str(payload.get("currency") or "kzt").upper()
+    by_date: dict[date, dict] = {}
+    for item in data:
+        dep_raw = item.get("departure_at") if isinstance(item, dict) else None
+        if not dep_raw:
+            continue
+        try:
+            dep_date = date.fromisoformat(str(dep_raw)[:10])
+        except ValueError:
+            continue
+        if dep_date <= ref_today or dep_date > ref_today + timedelta(days=65):
+            continue
+        quote = _travelpayouts_item_to_raw_quote(item, origin, destination, currency)
+        if quote is None:
+            continue
+        quote["departure_date"] = dep_date
+        existing = by_date.get(dep_date)
+        if existing is None or float(quote["price"]) < float(existing["price"]):
+            by_date[dep_date] = quote
+
+    quotes = [by_date[d] for d in sorted(by_date)]
     return {
-        "price": simulated_price,
-        "airline": random.choice(["KC", "IQ", "DV"]),
-        "flight_number": str(random.randint(100, 999)),
-        "transfers": 0,
-        "found_at": (datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(hours=random.randint(1, 60))).isoformat(),
+        "status": "ok" if quotes else "no_offer",
+        "provider": "travelpayouts",
+        "quotes": quotes,
+        "is_synthetic": False,
     }
+
+
+def _compute_observation_key(route_id: int, normalized: dict) -> str:
+    stamp = (
+        normalized["source_found_at"].isoformat()
+        if normalized["source_found_at"] is not None
+        else normalized["collected_at"].isoformat()
+    )
+    parts = [
+        str(route_id),
+        normalized["departure_date"].isoformat(),
+        normalized["provider"],
+        normalized["airline_code"] or "",
+        normalized["flight_number"] or "",
+        str(normalized["transfers"]),
+        f"{normalized['price_kzt']:.2f}",
+        stamp,
+    ]
+    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()
+
+
+def _evaluate_alerts_for_snapshot(db: Session, snapshot: PriceSnapshot) -> int:
+    if not snapshot.is_fresh:
+        return 0
+    alerts = (
+        db.query(PriceAlert)
+        .filter_by(route_id=snapshot.route_id, departure_date=snapshot.departure_date, is_active=True)
+        .all()
+    )
+    triggered = 0
+    for alert in alerts:
+        if float(snapshot.price_kzt) <= float(alert.threshold_kzt):
+            if (
+                alert.last_notified_price_kzt is None
+                or float(snapshot.price_kzt) < float(alert.last_notified_price_kzt)
+            ):
+                alert.last_notified_price_kzt = snapshot.price_kzt
+                alert.last_notified_at = utcnow_naive()
+                triggered += 1
+    return triggered
+
+
+def _persist_quote_and_check_alerts(
+    db: Session,
+    route_id: int,
+    raw_quote: dict,
+    target_date: date,
+    run_id: Optional[int] = None,
+) -> tuple[bool, bool, int]:
+    """Validate, deduplicate, and persist a quote; returns (saved, duplicate, alerts_triggered)."""
+    normalized = normalize_and_validate_quote(raw_quote, target_date)
+    obs_key = _compute_observation_key(route_id, normalized)
+
+    existing = db.query(PriceSnapshot).filter_by(observation_key=obs_key).first()
+
+    # For cached responses lacking an explicit source timestamp (e.g. Travelpayouts v3),
+    # avoid recording identical unchanged cache hits within the cache freshness window.
+    if existing is None and normalized["source_found_at"] is None and normalized["is_cached"]:
+        latest = (
+            db.query(PriceSnapshot)
+            .filter_by(
+                route_id=route_id,
+                departure_date=target_date,
+                provider=normalized["provider"],
+            )
+            .order_by(PriceSnapshot.collected_at.desc())
+            .first()
+        )
+        if latest is not None:
+            same_offer = (
+                round(float(latest.price_kzt), 2) == round(float(normalized["price_kzt"]), 2)
+                and latest.airline_code == normalized["airline_code"]
+                and latest.flight_number == normalized["flight_number"]
+                and latest.flight_departure_at == normalized["flight_departure_at"]
+                and latest.transfers == normalized["transfers"]
+            )
+            within_cache = (
+                normalized["collected_at"] - latest.collected_at
+            ) <= timedelta(hours=settings.CACHE_FRESHNESS_HOURS)
+            if same_offer and within_cache:
+                existing = latest
+
+    if existing is not None:
+        existing.last_seen_at = normalized["collected_at"]
+        existing.seen_count = (existing.seen_count or 1) + 1
+        triggered = _evaluate_alerts_for_snapshot(db, existing)
+        return False, True, triggered
+
+    snapshot = PriceSnapshot(
+        route_id=route_id,
+        observation_key=obs_key,
+        collection_run_id=run_id,
+        **normalized,
+    )
+    db.add(snapshot)
+    db.flush()
+    triggered = _evaluate_alerts_for_snapshot(db, snapshot)
+    return True, False, triggered
 
 
 def collect_prices_for_active_routes(db: Session, days_ahead: int = 7) -> dict:
+    """Collect one target date across active routes under a finite request budget."""
     routes = db.query(Route).filter_by(is_active=True).all()
-    saved_count = 0
-    triggered_alerts = 0
     target_date = date.today() + timedelta(days=days_ahead)
 
-    for route in routes:
-        raw_quote = fetch_route_price_from_api(route.origin_iata, route.destination_iata, target_date)
-        normalized = normalize_and_validate_quote(raw_quote, target_date)
+    run = CollectionRun(
+        trigger_mode="api",
+        provider="travelpayouts",
+        status="running",
+    )
+    db.add(run)
+    db.flush()
 
-        snapshot = PriceSnapshot(route_id=route.id, **normalized)
-        db.add(snapshot)
-        saved_count += 1
+    requests_made = 0
+    saved_count = 0
+    duplicates_skipped = 0
+    empty_responses = 0
+    error_count = 0
+    triggered_alerts = 0
 
-        if snapshot.is_fresh:
-            alerts = (
-                db.query(PriceAlert)
-                .filter_by(route_id=route.id, departure_date=target_date, is_active=True)
-                .all()
-            )
-            for alert in alerts:
-                if snapshot.price_kzt <= alert.threshold_kzt:
+    try:
+        for route in routes:
+            if requests_made >= settings.MAX_REQUESTS_PER_RUN:
+                break
+            requests_made += 1
+            raw_quote = fetch_route_price_from_api(route.origin_iata, route.destination_iata, target_date)
+            if "price" not in raw_quote:
+                status = raw_quote.get("status")
+                if status in ("no_offer", "skipped_no_token"):
+                    empty_responses += 1
+                else:
+                    error_count += 1
+                continue
+
+            try:
+                saved, duplicate, alerts = _persist_quote_and_check_alerts(
+                    db, route.id, raw_quote, target_date, run_id=run.id
+                )
+                if saved:
+                    saved_count += 1
+                elif duplicate:
+                    duplicates_skipped += 1
+                triggered_alerts += alerts
+            except ValueError:
+                error_count += 1
+
+        run.requests_made = requests_made
+        run.snapshots_saved = saved_count
+        run.duplicates_skipped = duplicates_skipped
+        run.empty_responses = empty_responses
+        run.error_count = error_count
+        run.alerts_triggered = triggered_alerts
+        if requests_made == 0:
+            run.status = "skipped_no_routes"
+        elif error_count > 0 and saved_count == 0 and duplicates_skipped == 0 and empty_responses == 0:
+            run.status = "failed"
+        elif error_count > 0:
+            run.status = "partial"
+        else:
+            run.status = "completed"
+        run.finished_at = utcnow_naive()
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+
+    return {
+        "run_id": run.id,
+        "status": run.status,
+        "requests_made": requests_made,
+        "snapshots_saved": saved_count,
+        "duplicates_skipped": duplicates_skipped,
+        "empty_responses": empty_responses,
+        "error_count": error_count,
+        "alerts_triggered": triggered_alerts,
+    }
+
+
+def run_automated_collection(
+    db: Session,
+    mode: str = "hybrid",
+    trigger_mode: str = "cli_scheduled",
+) -> dict:
+    """Run automated multi-tier collection (Travelpayouts monthly matrix + SerpApi live cohorts)."""
+    seed_initial_routes(db)
+    routes = db.query(Route).filter_by(is_active=True).order_by(Route.id.asc()).all()
+    today = date.today()
+    months = build_month_keys(today, months=2 if today.day < 20 else 3)
+    cohort_dates = build_fixed_cohort_dates(today, weeks_ahead=5)
+
+    run = CollectionRun(
+        trigger_mode=trigger_mode,
+        provider=mode,
+        status="running",
+    )
+    db.add(run)
+    db.flush()
+
+    requests_made = 0
+    saved_count = 0
+    duplicates_skipped = 0
+    empty_responses = 0
+    error_count = 0
+    triggered_alerts = 0
+    tier_details: dict[str, dict] = {}
+
+    try:
+        # Tier 1: Travelpayouts monthly batch sweep across all active routes (~60 days per route)
+        if mode in ("hybrid", "travelpayouts") and settings.TRAVELPAYOUTS_TOKEN:
+            tp_stats = {"requests": 0, "saved": 0, "duplicates": 0, "empty": 0, "errors": 0}
+            with httpx.Client(timeout=15.0) as client:
+                for route in routes:
+                    for month_key in months:
+                        if requests_made >= settings.MAX_REQUESTS_PER_RUN:
+                            break
+                        requests_made += 1
+                        tp_stats["requests"] += 1
+                        res = fetch_travelpayouts_month_quotes(
+                            route.origin_iata,
+                            route.destination_iata,
+                            month_key,
+                            today=today,
+                            client=client,
+                        )
+                        status = res.get("status")
+                        if status == "provider_error":
+                            error_count += 1
+                            tp_stats["errors"] += 1
+                            continue
+                        if status == "no_offer":
+                            empty_responses += 1
+                            tp_stats["empty"] += 1
+                            continue
+                        for quote in res.get("quotes", []):
+                            dep_date = quote["departure_date"]
+                            try:
+                                saved, dup, alerts = _persist_quote_and_check_alerts(
+                                    db, route.id, quote, dep_date, run_id=run.id
+                                )
+                                if saved:
+                                    saved_count += 1
+                                    tp_stats["saved"] += 1
+                                elif dup:
+                                    duplicates_skipped += 1
+                                    tp_stats["duplicates"] += 1
+                                triggered_alerts += alerts
+                            except ValueError:
+                                error_count += 1
+                                tp_stats["errors"] += 1
+                    if requests_made >= settings.MAX_REQUESTS_PER_RUN:
+                        break
+            tier_details["travelpayouts"] = tp_stats
+
+        # Tier 2: SerpApi Google Flights live non-cached benchmark on anchor routes & nearest cohorts
+        if mode in ("hybrid", "serpapi") and settings.SERPAPI_KEY:
+            serp_stats = {"requests": 0, "saved": 0, "duplicates": 0, "empty": 0, "errors": 0}
+            anchor_set = set(ANCHOR_ROUTE_PAIRS)
+            anchor_routes = [
+                r for r in routes if (r.origin_iata, r.destination_iata) in anchor_set
+            ] or routes[:4]
+            live_dates = cohort_dates[:2]
+            with httpx.Client(timeout=15.0) as client:
+                for route in anchor_routes:
+                    for dep_date in live_dates:
+                        if (
+                            serp_stats["requests"] >= settings.SERPAPI_MAX_REQUESTS_PER_RUN
+                            or requests_made >= settings.MAX_REQUESTS_PER_RUN
+                        ):
+                            break
+                        requests_made += 1
+                        serp_stats["requests"] += 1
+                        res = fetch_serpapi_google_flights_quotes(
+                            route.origin_iata,
+                            route.destination_iata,
+                            dep_date,
+                            api_key=settings.SERPAPI_KEY,
+                            direct_only=settings.TRAVELPAYOUTS_DIRECT_ONLY,
+                            client=client,
+                        )
+                        status = res.get("status")
+                        if status == "provider_error":
+                            error_count += 1
+                            serp_stats["errors"] += 1
+                            continue
+                        if status != "ok" or not res.get("cheapest"):
+                            empty_responses += 1
+                            serp_stats["empty"] += 1
+                            continue
+                        try:
+                            saved, dup, alerts = _persist_quote_and_check_alerts(
+                                db, route.id, res["cheapest"], dep_date, run_id=run.id
+                            )
+                            if saved:
+                                saved_count += 1
+                                serp_stats["saved"] += 1
+                            elif dup:
+                                duplicates_skipped += 1
+                                serp_stats["duplicates"] += 1
+                            triggered_alerts += alerts
+                        except ValueError:
+                            error_count += 1
+                            serp_stats["errors"] += 1
                     if (
-                        alert.last_notified_price_kzt is None
-                        or snapshot.price_kzt < alert.last_notified_price_kzt
+                        serp_stats["requests"] >= settings.SERPAPI_MAX_REQUESTS_PER_RUN
+                        or requests_made >= settings.MAX_REQUESTS_PER_RUN
                     ):
-                        alert.last_notified_price_kzt = snapshot.price_kzt
-                        alert.last_notified_at = datetime.now(timezone.utc).replace(tzinfo=None)
-                        triggered_alerts += 1
+                        break
+            tier_details["serpapi_google_flights"] = serp_stats
 
-    db.commit()
-    return {"snapshots_saved": saved_count, "alerts_triggered": triggered_alerts}
+        if requests_made == 0:
+            run.status = "skipped_no_token"
+        elif error_count > 0 and saved_count == 0 and duplicates_skipped == 0 and empty_responses == 0:
+            run.status = "failed"
+        elif error_count > 0:
+            run.status = "partial"
+        else:
+            run.status = "completed"
+
+        details_payload = {
+            "months": months,
+            "cohorts": [d.isoformat() for d in cohort_dates],
+            "tiers": tier_details,
+        }
+        run.requests_made = requests_made
+        run.snapshots_saved = saved_count
+        run.duplicates_skipped = duplicates_skipped
+        run.empty_responses = empty_responses
+        run.error_count = error_count
+        run.alerts_triggered = triggered_alerts
+        run.details_json = json.dumps(details_payload, ensure_ascii=False)
+        run.finished_at = utcnow_naive()
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+
+    return {
+        "run_id": run.id,
+        "status": run.status,
+        "mode": mode,
+        "requests_made": requests_made,
+        "snapshots_saved": saved_count,
+        "duplicates_skipped": duplicates_skipped,
+        "empty_responses": empty_responses,
+        "error_count": error_count,
+        "alerts_triggered": triggered_alerts,
+        "months": months,
+        "cohorts": [d.isoformat() for d in cohort_dates],
+        "tiers": tier_details,
+    }

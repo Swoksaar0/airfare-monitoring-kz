@@ -43,14 +43,29 @@ def evaluate_route_price(db: Session, route_id: int, dep_date: date) -> RouteAna
 
     prices = [float(s.price_kzt) for s in snapshots]
     current_price = prices[-1]
-    median_price = float(statistics.median(prices))
+    prior_prices = prices[:-1]
+
+    if not prior_prices:
+        return RouteAnalyticsOut(
+            route_id=route.id,
+            origin_iata=route.origin_iata,
+            destination_iata=route.destination_iata,
+            departure_date=dep_date,
+            current_min_price_kzt=round(current_price, 2),
+            historical_median_kzt=None,
+            expected_price_linear_kzt=None,
+            price_assessment="INSUFFICIENT_DATA",
+            total_observations=1,
+        )
+
+    # Compare the latest observation strictly against prior observations only.
+    median_price = float(statistics.median(prior_prices))
 
     expected_linear = median_price
-    if len(snapshots) >= 3:
+    if len(prior_prices) >= 2:
         x_days = [float(s.days_before_departure) for s in snapshots[:-1]]
-        y_prices = prices[:-1]
         target_days = float(snapshots[-1].days_before_departure)
-        expected_linear = float(_calculate_linear_prediction(x_days, y_prices, target_days))
+        expected_linear = float(_calculate_linear_prediction(x_days, prior_prices, target_days))
 
     if current_price <= median_price * 0.92:
         assessment = "LOW"
