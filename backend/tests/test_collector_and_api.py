@@ -1,0 +1,394 @@
+import atexit
+import contextlib
+from datetime import date, datetime, timedelta, timezone
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import tempfile
+import unittest
+from unittest.mock import MagicMock, patch
+
+_TEST_TMPDIR = Path(tempfile.mkdtemp(prefix="kz-airfare-tests-"))
+atexit.register(lambda: shutil.rmtree(_TEST_TMPDIR, ignore_errors=True))
+
+os.environ["DATABASE_URL"] = f"sqlite:///{(_TEST_TMPDIR / 'unit_test.sqlite3').as_posix()}"
+os.environ["COLLECT_API_KEY"] = "test-operator-secret"
+os.environ["TRAVELPAYOUTS_TOKEN"] = ""
+os.environ["SERPAPI_KEY"] = ""
+
+from fastapi.testclient import TestClient  # noqa: E402
+from sqlalchemy import event  # noqa: E402
+
+from app.config import settings  # noqa: E402
+from app.database import Base, SessionLocal, engine  # noqa: E402
+from app.main import app  # noqa: E402
+from app.models import CollectionRun, PriceAlert, PriceSnapshot, Route  # noqa: E402
+from app import cli  # noqa: E402
+from app.services.collector import (  # noqa: E402
+    collect_prices_for_active_routes,
+    run_automated_collection,
+    seed_initial_routes,
+)
+from app.services.providers.serpapi_flights import fetch_serpapi_google_flights_quotes  # noqa: E402
+from app.services.schedule_plan import (  # noqa: E402
+    build_fixed_cohort_dates,
+    build_month_keys,
+    build_target_dates,
+)
+
+
+@event.listens_for(engine, "connect")
+def _enable_sqlite_fk(dbapi_connection, _connection_record):
+    cursor = dbapi_connection.cursor()
+    cursor.execute("PRAGMA foreign_keys=ON")
+    cursor.close()
+
+
+def _reset_database():
+    Base.metadata.drop_all(bind=engine)
+    Base.metadata.create_all(bind=engine)
+    with SessionLocal() as db:
+        seed_initial_routes(db)
+
+
+class SchedulePlanTests(unittest.TestCase):
+    def test_fixed_cohorts_overlap_across_consecutive_days(self):
+        day1 = build_fixed_cohort_dates(date(2026, 11, 30), weeks_ahead=5)
+        day2 = build_fixed_cohort_dates(date(2026, 12, 1), weeks_ahead=5)
+
+        self.assertTrue(len(day1) >= 8)
+        self.assertTrue(all(d.weekday() in (0, 4) for d in day1))
+        self.assertTrue(all(d > date(2026, 11, 30) for d in day1))
+        overlap = set(day1) & set(day2)
+        self.assertEqual(len(overlap), len(day1))
+
+    def test_month_keys_crosses_year_boundary(self):
+        keys = build_month_keys(date(2026, 11, 30), months=3)
+        self.assertEqual(keys, ["2026-11", "2026-12", "2027-01"])
+
+    def test_build_target_dates_sorted_and_unique(self):
+        targets = build_target_dates(date(2026, 11, 30), include_rolling=True, weeks_ahead=4)
+        self.assertEqual(targets, sorted(set(targets)))
+        self.assertIn(date(2026, 12, 7), targets)
+
+
+class CollectorAndDeduplicationTests(unittest.TestCase):
+    def setUp(self):
+        _reset_database()
+
+    def test_travelpayouts_monthly_sweep_deduplicates_cache_hits(self):
+        dep1 = (date.today() + timedelta(days=5)).isoformat()
+        dep2 = (date.today() + timedelta(days=12)).isoformat()
+        past_dep = (date.today() - timedelta(days=1)).isoformat()
+
+        with SessionLocal() as db:
+            routes = db.query(Route).order_by(Route.id.asc()).all()
+            for r in routes[1:]:
+                r.is_active = False
+            active_route = routes[0]
+            db.commit()
+
+            price_for_dep1 = 22500
+
+            def fake_get(url, params=None):
+                month_filter = (params or {}).get("departure_at", "")
+                all_items = [
+                    {
+                        "origin": active_route.origin_iata,
+                        "destination": active_route.destination_iata,
+                        "price": price_for_dep1,
+                        "airline": "FS",
+                        "flight_number": "7051",
+                        "departure_at": f"{dep1}T08:15:00+05:00",
+                        "transfers": 0,
+                    },
+                    {
+                        "origin": active_route.origin_iata,
+                        "destination": active_route.destination_iata,
+                        "price": 26900,
+                        "airline": "KC",
+                        "flight_number": "851",
+                        "departure_at": f"{dep2}T14:00:00+05:00",
+                        "transfers": 0,
+                    },
+                    {
+                        "origin": active_route.origin_iata,
+                        "destination": active_route.destination_iata,
+                        "price": 19000,
+                        "airline": "DV",
+                        "flight_number": "701",
+                        "departure_at": f"{past_dep}T10:00:00+05:00",
+                        "transfers": 0,
+                    },
+                ]
+                filtered = [
+                    item
+                    for item in all_items
+                    if not month_filter or item["departure_at"].startswith(month_filter)
+                ]
+                resp = MagicMock()
+                resp.raise_for_status.return_value = None
+                resp.json.return_value = {
+                    "success": True,
+                    "currency": "kzt",
+                    "data": filtered,
+                }
+                return resp
+
+            with patch.object(settings, "TRAVELPAYOUTS_TOKEN", "test-tp-token"), patch(
+                "app.services.collector.httpx.Client"
+            ) as mock_client_cls:
+                mock_client_cls.return_value.__enter__.return_value.get.side_effect = fake_get
+
+                first = run_automated_collection(db, mode="travelpayouts", trigger_mode="test")
+                self.assertEqual(first["status"], "completed")
+                self.assertEqual(first["snapshots_saved"], 2)
+                self.assertEqual(first["duplicates_skipped"], 0)
+
+                snapshots = db.query(PriceSnapshot).order_by(PriceSnapshot.departure_date.asc()).all()
+                self.assertEqual(len(snapshots), 2)
+                self.assertIsNone(snapshots[0].source_found_at)
+                self.assertIsNotNone(snapshots[0].flight_departure_at)
+                self.assertTrue(snapshots[0].is_fresh)
+                self.assertTrue(snapshots[0].is_cached)
+                self.assertEqual(snapshots[0].seen_count, 1)
+
+                # Replay exact same monthly response -> deduplicated
+                second = run_automated_collection(db, mode="travelpayouts", trigger_mode="test")
+                self.assertEqual(second["snapshots_saved"], 0)
+                self.assertEqual(second["duplicates_skipped"], 2)
+                self.assertEqual(db.query(PriceSnapshot).count(), 2)
+                refreshed = db.query(PriceSnapshot).filter_by(id=snapshots[0].id).one()
+                self.assertEqual(refreshed.seen_count, 2)
+
+                # Price drops on dep1 while dep2 stays unchanged -> 1 saved, 1 duplicate
+                price_for_dep1 = 21100
+                third = run_automated_collection(db, mode="travelpayouts", trigger_mode="test")
+                self.assertEqual(third["snapshots_saved"], 1)
+                self.assertEqual(third["duplicates_skipped"], 1)
+                self.assertEqual(db.query(PriceSnapshot).count(), 3)
+
+
+class SerpApiAdapterTests(unittest.TestCase):
+    def setUp(self):
+        _reset_database()
+
+    def test_serpapi_parses_direct_cheapest_quote_and_respects_budget(self):
+        target = date.today() + timedelta(days=7)
+        mock_payload = {
+            "search_metadata": {"status": "Success"},
+            "best_flights": [
+                {
+                    "price": 29500,
+                    "flights": [
+                        {
+                            "airline": "Air Astana",
+                            "flight_number": "KC 851",
+                            "departure_airport": {"id": "ALA", "time": f"{target.isoformat()} 07:30"},
+                            "arrival_airport": {"id": "NQZ", "time": f"{target.isoformat()} 09:15"},
+                        }
+                    ],
+                },
+                {
+                    "price": 15200,
+                    "flights": [
+                        {
+                            "airline": "SCAT",
+                            "flight_number": "DV 701",
+                            "departure_airport": {"id": "ALA", "time": f"{target.isoformat()} 06:00"},
+                            "arrival_airport": {"id": "CIT", "time": f"{target.isoformat()} 07:10"},
+                        },
+                        {
+                            "airline": "SCAT",
+                            "flight_number": "DV 702",
+                            "departure_airport": {"id": "CIT", "time": f"{target.isoformat()} 09:00"},
+                            "arrival_airport": {"id": "NQZ", "time": f"{target.isoformat()} 10:45"},
+                        },
+                    ],
+                },
+            ],
+            "other_flights": [
+                {
+                    "price": 19900,
+                    "flights": [
+                        {
+                            "airline": "FlyArystan",
+                            "flight_number": "FS 7121",
+                            "departure_airport": {"id": "ALA", "time": f"{target.isoformat()} 11:20"},
+                            "arrival_airport": {"id": "NQZ", "time": f"{target.isoformat()} 13:05"},
+                        }
+                    ],
+                }
+            ],
+        }
+
+        mock_client = MagicMock()
+        mock_client.get.return_value.raise_for_status.return_value = None
+        mock_client.get.return_value.json.return_value = mock_payload
+
+        res = fetch_serpapi_google_flights_quotes(
+            "ALA",
+            "NQZ",
+            target,
+            api_key="test-serp-key",
+            direct_only=True,
+            client=mock_client,
+        )
+        self.assertEqual(res["status"], "ok")
+        self.assertFalse(res["is_synthetic"])
+        self.assertEqual(len(res["quotes"]), 2)
+        self.assertEqual(res["cheapest"]["price"], 19900.0)
+        self.assertEqual(res["cheapest"]["airline"], "FS")
+        self.assertEqual(res["cheapest"]["flight_number"], "7121")
+        self.assertFalse(res["cheapest"]["is_cached"])
+
+        with SessionLocal() as db, patch.object(settings, "SERPAPI_KEY", "test-serp-key"), patch.object(
+            settings, "SERPAPI_MAX_REQUESTS_PER_RUN", 3
+        ), patch("app.services.collector.httpx.Client") as mock_http_cls:
+            mock_http_cls.return_value.__enter__.return_value.get.side_effect = (
+                lambda url, params=None: mock_client.get(url, params=params)
+            )
+            summary = run_automated_collection(db, mode="serpapi", trigger_mode="test")
+            self.assertEqual(summary["requests_made"], 3)
+            live_rows = db.query(PriceSnapshot).filter_by(provider="serpapi_google_flights").all()
+            self.assertGreaterEqual(len(live_rows), 1)
+            self.assertFalse(live_rows[0].is_cached)
+            self.assertIsNotNone(live_rows[0].source_found_at)
+
+
+class ApiEndpointTests(unittest.TestCase):
+    def setUp(self):
+        _reset_database()
+
+    def test_collect_auth_and_history_date_isolation_and_alerts(self):
+        target1 = date.today() + timedelta(days=7)
+        target2 = date.today() + timedelta(days=10)
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+
+        with TestClient(app) as client:
+            routes = client.get("/api/v1/routes").json()
+            self.assertEqual(len(routes), 12)
+            rid = routes[0]["id"]
+
+            self.assertEqual(client.post("/api/v1/collect", params={"days_ahead": 99}).status_code, 422)
+            self.assertEqual(client.post("/api/v1/collect", params={"days_ahead": 7}).status_code, 401)
+            self.assertEqual(
+                client.post(
+                    "/api/v1/collect",
+                    params={"days_ahead": 7},
+                    headers={"X-Collect-Token": "wrong-token"},
+                ).status_code,
+                401,
+            )
+
+            with patch.object(settings, "COLLECT_API_KEY", "test-operator-secret"):
+                ok_resp = client.post(
+                    "/api/v1/collect",
+                    params={"days_ahead": 7},
+                    headers={"X-Collect-Token": "test-operator-secret"},
+                )
+            self.assertEqual(ok_resp.status_code, 200)
+            self.assertEqual(ok_resp.json()["snapshots_saved"], 0)
+
+            runs_resp = client.get("/api/v1/collection-runs")
+            self.assertEqual(runs_resp.status_code, 200)
+            self.assertGreaterEqual(len(runs_resp.json()), 1)
+
+            with SessionLocal() as db:
+                db.add(
+                    PriceSnapshot(
+                        route_id=rid,
+                        departure_date=target1,
+                        price_kzt=24000,
+                        airline_code="KC",
+                        flight_number="851",
+                        source_found_at=now,
+                        collected_at=now,
+                        is_fresh=True,
+                        days_before_departure=7,
+                    )
+                )
+                db.add(
+                    PriceSnapshot(
+                        route_id=rid,
+                        departure_date=target2,
+                        price_kzt=31000,
+                        airline_code="DV",
+                        flight_number="703",
+                        source_found_at=now,
+                        collected_at=now,
+                        is_fresh=True,
+                        days_before_departure=10,
+                    )
+                )
+                db.commit()
+
+            hist1 = client.get(
+                f"/api/v1/routes/{rid}/history",
+                params={"departure_date": target1.isoformat()},
+            ).json()
+            self.assertEqual(len(hist1), 1)
+            self.assertEqual(hist1[0]["departure_date"], target1.isoformat())
+            self.assertEqual(hist1[0]["flight_number"], "851")
+
+            self.assertEqual(
+                client.post(
+                    "/api/v1/alerts",
+                    json={
+                        "device_token": "   ",
+                        "route_id": rid,
+                        "departure_date": target1.isoformat(),
+                        "threshold_kzt": 25000,
+                    },
+                ).status_code,
+                422,
+            )
+            self.assertEqual(
+                client.post(
+                    "/api/v1/alerts",
+                    json={
+                        "device_token": "fcm-token-ok",
+                        "route_id": 999999,
+                        "departure_date": target1.isoformat(),
+                        "threshold_kzt": 25000,
+                    },
+                ).status_code,
+                404,
+            )
+
+
+class CliTests(unittest.TestCase):
+    def setUp(self):
+        _reset_database()
+
+    def test_cli_plan_collect_and_status(self):
+        summary_file = _TEST_TMPDIR / "cli_summary.md"
+        plan_buf = io.StringIO()
+        with contextlib.redirect_stdout(plan_buf):
+            self.assertEqual(cli.main(["plan"]), 0)
+        plan_json = json.loads(plan_buf.getvalue())
+        self.assertGreaterEqual(len(plan_json["fixed_cohort_dates"]), 8)
+
+        collect_buf = io.StringIO()
+        with contextlib.redirect_stdout(collect_buf):
+            self.assertEqual(
+                cli.main(["collect", "--mode", "hybrid", "--summary-markdown", str(summary_file)]),
+                0,
+            )
+        collect_json = json.loads(collect_buf.getvalue())
+        self.assertEqual(collect_json["status"], "skipped_no_token")
+        self.assertTrue(summary_file.exists())
+        self.assertIn("skipped_no_token", summary_file.read_text(encoding="utf-8"))
+
+        status_buf = io.StringIO()
+        with contextlib.redirect_stdout(status_buf):
+            self.assertEqual(cli.main(["status"]), 0)
+        status_json = json.loads(status_buf.getvalue())
+        self.assertEqual(status_json["routes_count"], 12)
+        self.assertEqual(len(status_json["recent_runs"]), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

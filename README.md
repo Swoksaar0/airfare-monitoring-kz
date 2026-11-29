@@ -425,3 +425,7 @@ Before submission, review the exact revision and create the required `pre-defens
 4. Add input validation, controlled collection access, automated tests, and reproducible dependencies.
 5. Publish the mandatory documents, diagrams, and clickable prototype.
 6. Implement and evaluate the mobile client and actual notification delivery.
+
+## Automated data collection setup
+
+For unattended twice-daily collection via GitHub Actions (`Travelpayouts v3` monthly matrix + `SerpApi Google Flights` live cohort benchmark) and CLI/daemon usage, see [backend/COLLECTION_SETUP.md](backend/COLLECTION_SETUP.md).
