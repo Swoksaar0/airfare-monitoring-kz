@@ -11,3 +11,5 @@ __pycache__/
 .pytest_cache/
 backend-results*.json
 run_summary.md
+.neon
+node_modules/

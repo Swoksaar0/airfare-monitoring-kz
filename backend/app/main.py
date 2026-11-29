@@ -7,7 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.database import Base, SessionLocal, engine, get_db
+from app.database import Base, SessionLocal, get_db, get_migration_engine
 from app.models import CollectionRun, PriceAlert, PriceSnapshot, Route
 from app.schemas import (
     AlertCreate,
@@ -27,7 +27,7 @@ from app.services.collector import (
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    Base.metadata.create_all(bind=engine)
+    Base.metadata.create_all(bind=get_migration_engine())
     with SessionLocal() as db:
         seed_initial_routes(db)
     yield

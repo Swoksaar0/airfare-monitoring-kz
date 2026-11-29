@@ -58,7 +58,7 @@ jobs:
 
           SELECTED_MODE="${{ inputs.mode }}"
           if [ -z "$SELECTED_MODE" ]; then
-            UTC_HOUR=$(date -u +%H)
+            UTC_HOUR=$(date -u +%-H)
             # Run live SerpApi benchmark once daily on the morning slot (<= 8 req/day = 240/mo),
             # and Travelpayouts-only on the evening slot to stay within SerpApi's 250/mo free tier.
             if [ "$UTC_HOUR" -lt 12 ]; then

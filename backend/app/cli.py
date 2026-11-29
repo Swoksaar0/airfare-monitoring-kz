@@ -9,7 +9,7 @@ from typing import Optional
 from sqlalchemy import func
 
 from app.config import settings
-from app.database import Base, SessionLocal, engine
+from app.database import Base, SessionLocal, get_migration_engine
 from app.models import CollectionRun, PriceSnapshot, Route
 from app.services.collector import (
     collect_prices_for_active_routes,
@@ -89,7 +89,7 @@ def cmd_collect(
     days_ahead: int = 7,
     summary_markdown: Optional[Path] = None,
 ) -> dict:
-    Base.metadata.create_all(bind=engine)
+    Base.metadata.create_all(bind=get_migration_engine())
     with SessionLocal() as db:
         seed_initial_routes(db)
         if mode == "single":
@@ -104,7 +104,7 @@ def cmd_collect(
 
 
 def cmd_status() -> dict:
-    Base.metadata.create_all(bind=engine)
+    Base.metadata.create_all(bind=get_migration_engine())
     with SessionLocal() as db:
         routes_count = db.query(func.count(Route.id)).scalar() or 0
         snapshots_count = db.query(func.count(PriceSnapshot.id)).scalar() or 0
