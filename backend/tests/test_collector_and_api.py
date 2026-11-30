@@ -170,6 +170,58 @@ class CollectorAndDeduplicationTests(unittest.TestCase):
                 self.assertEqual(third["duplicates_skipped"], 1)
                 self.assertEqual(db.query(PriceSnapshot).count(), 3)
 
+    def test_batched_collection_triggers_alert_once_and_suppresses_replay(self):
+        utc_today = datetime.now(timezone.utc).date()
+        dep_date = utc_today + timedelta(days=6)
+        dep_str = dep_date.isoformat()
+
+        with SessionLocal() as db:
+            routes = db.query(Route).order_by(Route.id.asc()).all()
+            for r in routes[1:]:
+                r.is_active = False
+            active_route = routes[0]
+            db.add(
+                PriceAlert(
+                    device_token="test-fcm-device",
+                    route_id=active_route.id,
+                    departure_date=dep_date,
+                    threshold_kzt=25000,
+                    is_active=True,
+                )
+            )
+            db.commit()
+
+            def fake_get(url, params=None):
+                month_filter = (params or {}).get("departure_at", "")
+                items = [
+                    {
+                        "origin": active_route.origin_iata,
+                        "destination": active_route.destination_iata,
+                        "price": 22500,
+                        "airline": "FS",
+                        "flight_number": "7051",
+                        "departure_at": f"{dep_str}T08:15:00+05:00",
+                        "transfers": 0,
+                    }
+                ]
+                filtered = [i for i in items if not month_filter or i["departure_at"].startswith(month_filter)]
+                resp = MagicMock()
+                resp.raise_for_status.return_value = None
+                resp.json.return_value = {"success": True, "currency": "kzt", "data": filtered}
+                return resp
+
+            with patch.object(settings, "TRAVELPAYOUTS_TOKEN", "test-tp-token"), patch(
+                "app.services.collector.httpx.Client"
+            ) as mock_client_cls:
+                mock_client_cls.return_value.__enter__.return_value.get.side_effect = fake_get
+
+                first = run_automated_collection(db, mode="travelpayouts", trigger_mode="test")
+                self.assertEqual(first["alerts_triggered"], 1)
+
+                second = run_automated_collection(db, mode="travelpayouts", trigger_mode="test")
+                self.assertEqual(second["alerts_triggered"], 0)
+                self.assertEqual(second["duplicates_skipped"], 1)
+
 
 class SerpApiAdapterTests(unittest.TestCase):
     def setUp(self):
@@ -256,6 +308,52 @@ class SerpApiAdapterTests(unittest.TestCase):
             self.assertGreaterEqual(len(live_rows), 1)
             self.assertFalse(live_rows[0].is_cached)
             self.assertIsNotNone(live_rows[0].source_found_at)
+
+    def test_serpapi_daily_guard_skips_second_same_day_run_unless_forced(self):
+        target = datetime.now(timezone.utc).date() + timedelta(days=7)
+        mock_payload = {
+            "search_metadata": {"status": "Success"},
+            "best_flights": [
+                {
+                    "price": 24500,
+                    "flights": [
+                        {
+                            "airline": "FlyArystan",
+                            "flight_number": "FS 7057",
+                            "departure_airport": {"id": "ALA", "time": f"{target.isoformat()} 18:00"},
+                            "arrival_airport": {"id": "NQZ", "time": f"{target.isoformat()} 19:45"},
+                        }
+                    ],
+                }
+            ],
+        }
+        mock_client = MagicMock()
+        mock_client.get.return_value.raise_for_status.return_value = None
+        mock_client.get.return_value.json.return_value = mock_payload
+
+        with SessionLocal() as db, patch.object(settings, "SERPAPI_KEY", "test-serp-key"), patch.object(
+            settings, "SERPAPI_MAX_REQUESTS_PER_RUN", 2
+        ), patch("app.services.collector.httpx.Client") as mock_http_cls:
+            mock_http_cls.return_value.__enter__.return_value.get.side_effect = (
+                lambda url, params=None: mock_client.get(url, params=params)
+            )
+            first = run_automated_collection(db, mode="serpapi", trigger_mode="test")
+            self.assertEqual(first["status"], "completed")
+            self.assertEqual(first["tiers"]["serpapi_google_flights"]["requests"], 2)
+
+            second = run_automated_collection(db, mode="serpapi", trigger_mode="test")
+            self.assertEqual(second["status"], "completed")
+            self.assertEqual(second["requests_made"], 0)
+            self.assertEqual(second["tiers"]["serpapi_google_flights"]["requests"], 0)
+            self.assertEqual(
+                second["tiers"]["serpapi_google_flights"]["skipped_reason"],
+                "already_collected_today",
+            )
+
+            forced = run_automated_collection(
+                db, mode="serpapi", trigger_mode="test", force_serpapi=True
+            )
+            self.assertEqual(forced["tiers"]["serpapi_google_flights"]["requests"], 2)
 
 
 class ApiEndpointTests(unittest.TestCase):

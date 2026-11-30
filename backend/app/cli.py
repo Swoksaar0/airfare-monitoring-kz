@@ -44,14 +44,15 @@ def _format_summary_markdown(result: dict) -> str:
         lines.extend(
             [
                 "",
-                "| Provider | Requests | Saved | Duplicates | Empty | Errors |",
-                "| --- | ---: | ---: | ---: | ---: | ---: |",
+                "| Provider | Requests | Saved | Duplicates | Empty | Errors | Note |",
+                "| --- | ---: | ---: | ---: | ---: | ---: | --- |",
             ]
         )
         for name, stats in tiers.items():
+            note = stats.get("skipped_reason") or "ok"
             lines.append(
                 f"| `{name}` | {stats.get('requests', 0)} | {stats.get('saved', 0)} | "
-                f"{stats.get('duplicates', 0)} | {stats.get('empty', 0)} | {stats.get('errors', 0)} |"
+                f"{stats.get('duplicates', 0)} | {stats.get('empty', 0)} | {stats.get('errors', 0)} | {note} |"
             )
     if result.get("status") == "skipped_no_token":
         lines.extend(
@@ -88,6 +89,7 @@ def cmd_collect(
     mode: str = "hybrid",
     days_ahead: int = 7,
     summary_markdown: Optional[Path] = None,
+    force_serpapi: bool = False,
 ) -> dict:
     Base.metadata.create_all(bind=get_migration_engine())
     with SessionLocal() as db:
@@ -96,7 +98,12 @@ def cmd_collect(
             result = collect_prices_for_active_routes(db, days_ahead=days_ahead)
             result["mode"] = "single"
         else:
-            result = run_automated_collection(db, mode=mode, trigger_mode="cli_scheduled")
+            result = run_automated_collection(
+                db,
+                mode=mode,
+                trigger_mode="cli_scheduled",
+                force_serpapi=force_serpapi,
+            )
 
     if summary_markdown is not None:
         summary_markdown.write_text(_format_summary_markdown(result), encoding="utf-8")
@@ -196,6 +203,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional output path for Markdown summary",
     )
+    collect_parser.add_argument(
+        "--force-serpapi",
+        action="store_true",
+        default=False,
+        help="Allow SerpApi collection even if already collected today (UTC)",
+    )
 
     daemon_parser = subparsers.add_parser("daemon", help="Run collection periodically in a loop")
     daemon_parser.add_argument(
@@ -233,6 +246,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             mode=args.mode,
             days_ahead=args.days_ahead,
             summary_markdown=args.summary_markdown,
+            force_serpapi=args.force_serpapi,
         )
         print(json.dumps(result, indent=2, ensure_ascii=False))
         return 0

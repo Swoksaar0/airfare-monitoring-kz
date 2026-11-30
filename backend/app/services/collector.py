@@ -337,14 +337,9 @@ def _compute_observation_key(route_id: int, normalized: dict) -> str:
     return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()
 
 
-def _evaluate_alerts_for_snapshot(db: Session, snapshot: PriceSnapshot) -> int:
-    if not snapshot.is_fresh:
+def _evaluate_alerts_list(alerts: list[PriceAlert], snapshot: PriceSnapshot) -> int:
+    if not snapshot.is_fresh or not alerts:
         return 0
-    alerts = (
-        db.query(PriceAlert)
-        .filter_by(route_id=snapshot.route_id, departure_date=snapshot.departure_date, is_active=True)
-        .all()
-    )
     triggered = 0
     for alert in alerts:
         if float(snapshot.price_kzt) <= float(alert.threshold_kzt):
@@ -356,6 +351,33 @@ def _evaluate_alerts_for_snapshot(db: Session, snapshot: PriceSnapshot) -> int:
                 alert.last_notified_at = utcnow_naive()
                 triggered += 1
     return triggered
+
+
+def _evaluate_alerts_for_snapshot(db: Session, snapshot: PriceSnapshot) -> int:
+    if not snapshot.is_fresh:
+        return 0
+    alerts = (
+        db.query(PriceAlert)
+        .filter_by(route_id=snapshot.route_id, departure_date=snapshot.departure_date, is_active=True)
+        .all()
+    )
+    return _evaluate_alerts_list(alerts, snapshot)
+
+
+def _is_cached_duplicate(latest: Optional[PriceSnapshot], normalized: dict) -> bool:
+    if latest is None:
+        return False
+    same_offer = (
+        round(float(latest.price_kzt), 2) == round(float(normalized["price_kzt"]), 2)
+        and latest.airline_code == normalized["airline_code"]
+        and latest.flight_number == normalized["flight_number"]
+        and latest.flight_departure_at == normalized["flight_departure_at"]
+        and latest.transfers == normalized["transfers"]
+    )
+    within_cache = (
+        normalized["collected_at"] - latest.collected_at
+    ) <= timedelta(hours=settings.CACHE_FRESHNESS_HOURS)
+    return same_offer and within_cache
 
 
 def _persist_quote_and_check_alerts(
@@ -384,19 +406,8 @@ def _persist_quote_and_check_alerts(
             .order_by(PriceSnapshot.collected_at.desc())
             .first()
         )
-        if latest is not None:
-            same_offer = (
-                round(float(latest.price_kzt), 2) == round(float(normalized["price_kzt"]), 2)
-                and latest.airline_code == normalized["airline_code"]
-                and latest.flight_number == normalized["flight_number"]
-                and latest.flight_departure_at == normalized["flight_departure_at"]
-                and latest.transfers == normalized["transfers"]
-            )
-            within_cache = (
-                normalized["collected_at"] - latest.collected_at
-            ) <= timedelta(hours=settings.CACHE_FRESHNESS_HOURS)
-            if same_offer and within_cache:
-                existing = latest
+        if _is_cached_duplicate(latest, normalized):
+            existing = latest
 
     if existing is not None:
         existing.last_seen_at = normalized["collected_at"]
@@ -413,6 +424,48 @@ def _persist_quote_and_check_alerts(
     db.add(snapshot)
     db.flush()
     triggered = _evaluate_alerts_for_snapshot(db, snapshot)
+    return True, False, triggered
+
+
+def _persist_quote_batched(
+    db: Session,
+    route_id: int,
+    raw_quote: dict,
+    target_date: date,
+    run_id: Optional[int],
+    by_obs_key: dict[str, PriceSnapshot],
+    latest_by_slot: dict[tuple[int, date, str], PriceSnapshot],
+    alerts_by_slot: dict[tuple[int, date], list[PriceAlert]],
+) -> tuple[bool, bool, int]:
+    """Validate, deduplicate against preloaded caches, and queue insert/update without per-row flush."""
+    normalized = normalize_and_validate_quote(raw_quote, target_date)
+    obs_key = _compute_observation_key(route_id, normalized)
+    slot = (route_id, target_date, normalized["provider"])
+
+    existing = by_obs_key.get(obs_key)
+    if existing is None and normalized["source_found_at"] is None and normalized["is_cached"]:
+        latest = latest_by_slot.get(slot)
+        if _is_cached_duplicate(latest, normalized):
+            existing = latest
+
+    slot_alerts = alerts_by_slot.get((route_id, target_date), [])
+
+    if existing is not None:
+        existing.last_seen_at = normalized["collected_at"]
+        existing.seen_count = (existing.seen_count or 1) + 1
+        triggered = _evaluate_alerts_list(slot_alerts, existing)
+        return False, True, triggered
+
+    snapshot = PriceSnapshot(
+        route_id=route_id,
+        observation_key=obs_key,
+        collection_run_id=run_id,
+        **normalized,
+    )
+    db.add(snapshot)
+    by_obs_key[obs_key] = snapshot
+    latest_by_slot[slot] = snapshot
+    triggered = _evaluate_alerts_list(slot_alerts, snapshot)
     return True, False, triggered
 
 
@@ -498,13 +551,41 @@ def run_automated_collection(
     db: Session,
     mode: str = "hybrid",
     trigger_mode: str = "cli_scheduled",
+    force_serpapi: bool = False,
 ) -> dict:
     """Run automated multi-tier collection (Travelpayouts monthly matrix + SerpApi live cohorts)."""
     seed_initial_routes(db)
     routes = db.query(Route).filter_by(is_active=True).order_by(Route.id.asc()).all()
-    today = date.today()
+    now_utc = utcnow_naive()
+    today = now_utc.date()
     months = build_month_keys(today, months=2 if today.day < 20 else 3)
     cohort_dates = build_fixed_cohort_dates(today, weeks_ahead=5)
+
+    # Preload active future snapshots and alerts in 2 queries so remote DB runs stay fast.
+    existing_snapshots = (
+        db.query(PriceSnapshot)
+        .filter(
+            PriceSnapshot.departure_date >= today,
+            PriceSnapshot.collected_at >= now_utc - timedelta(days=65),
+        )
+        .order_by(PriceSnapshot.collected_at.asc(), PriceSnapshot.id.asc())
+        .all()
+    )
+    by_obs_key: dict[str, PriceSnapshot] = {}
+    latest_by_slot: dict[tuple[int, date, str], PriceSnapshot] = {}
+    for snap in existing_snapshots:
+        if snap.observation_key:
+            by_obs_key[snap.observation_key] = snap
+        latest_by_slot[(snap.route_id, snap.departure_date, snap.provider)] = snap
+
+    active_alerts = (
+        db.query(PriceAlert)
+        .filter(PriceAlert.is_active.is_(True), PriceAlert.departure_date >= today)
+        .all()
+    )
+    alerts_by_slot: dict[tuple[int, date], list[PriceAlert]] = {}
+    for alert in active_alerts:
+        alerts_by_slot.setdefault((alert.route_id, alert.departure_date), []).append(alert)
 
     run = CollectionRun(
         trigger_mode=trigger_mode,
@@ -552,8 +633,15 @@ def run_automated_collection(
                         for quote in res.get("quotes", []):
                             dep_date = quote["departure_date"]
                             try:
-                                saved, dup, alerts = _persist_quote_and_check_alerts(
-                                    db, route.id, quote, dep_date, run_id=run.id
+                                saved, dup, alerts = _persist_quote_batched(
+                                    db,
+                                    route.id,
+                                    quote,
+                                    dep_date,
+                                    run.id,
+                                    by_obs_key,
+                                    latest_by_slot,
+                                    alerts_by_slot,
                                 )
                                 if saved:
                                     saved_count += 1
@@ -569,63 +657,96 @@ def run_automated_collection(
                         break
             tier_details["travelpayouts"] = tp_stats
 
-        # Tier 2: SerpApi Google Flights live non-cached benchmark on anchor routes & nearest cohorts
+        # Tier 2: SerpApi Google Flights live non-cached benchmark on anchor routes & nearest cohorts.
+        # Guarded to run at most once per UTC day unless `force_serpapi=True` so backup cron slots
+        # never exhaust the 250/month free quota.
         if mode in ("hybrid", "serpapi") and settings.SERPAPI_KEY:
-            serp_stats = {"requests": 0, "saved": 0, "duplicates": 0, "empty": 0, "errors": 0}
-            anchor_set = set(ANCHOR_ROUTE_PAIRS)
-            anchor_routes = [
-                r for r in routes if (r.origin_iata, r.destination_iata) in anchor_set
-            ] or routes[:4]
-            live_dates = cohort_dates[:2]
-            with httpx.Client(timeout=15.0) as client:
-                for route in anchor_routes:
-                    for dep_date in live_dates:
+            day_start_utc = datetime(today.year, today.month, today.day)
+            has_serpapi_today = (
+                db.query(PriceSnapshot.id)
+                .filter(
+                    PriceSnapshot.provider == "serpapi_google_flights",
+                    PriceSnapshot.collected_at >= day_start_utc,
+                )
+                .first()
+                is not None
+            )
+            if has_serpapi_today and not force_serpapi:
+                tier_details["serpapi_google_flights"] = {
+                    "requests": 0,
+                    "saved": 0,
+                    "duplicates": 0,
+                    "empty": 0,
+                    "errors": 0,
+                    "skipped_reason": "already_collected_today",
+                }
+            else:
+                serp_stats = {"requests": 0, "saved": 0, "duplicates": 0, "empty": 0, "errors": 0}
+                anchor_set = set(ANCHOR_ROUTE_PAIRS)
+                anchor_routes = [
+                    r for r in routes if (r.origin_iata, r.destination_iata) in anchor_set
+                ] or routes[:4]
+                live_dates = cohort_dates[:2]
+                with httpx.Client(timeout=15.0) as client:
+                    for route in anchor_routes:
+                        for dep_date in live_dates:
+                            if (
+                                serp_stats["requests"] >= settings.SERPAPI_MAX_REQUESTS_PER_RUN
+                                or requests_made >= settings.MAX_REQUESTS_PER_RUN
+                            ):
+                                break
+                            requests_made += 1
+                            serp_stats["requests"] += 1
+                            res = fetch_serpapi_google_flights_quotes(
+                                route.origin_iata,
+                                route.destination_iata,
+                                dep_date,
+                                api_key=settings.SERPAPI_KEY,
+                                direct_only=settings.TRAVELPAYOUTS_DIRECT_ONLY,
+                                client=client,
+                            )
+                            status = res.get("status")
+                            if status == "provider_error":
+                                error_count += 1
+                                serp_stats["errors"] += 1
+                                continue
+                            if status != "ok" or not res.get("cheapest"):
+                                empty_responses += 1
+                                serp_stats["empty"] += 1
+                                continue
+                            try:
+                                saved, dup, alerts = _persist_quote_batched(
+                                    db,
+                                    route.id,
+                                    res["cheapest"],
+                                    dep_date,
+                                    run.id,
+                                    by_obs_key,
+                                    latest_by_slot,
+                                    alerts_by_slot,
+                                )
+                                if saved:
+                                    saved_count += 1
+                                    serp_stats["saved"] += 1
+                                elif dup:
+                                    duplicates_skipped += 1
+                                    serp_stats["duplicates"] += 1
+                                triggered_alerts += alerts
+                            except ValueError:
+                                error_count += 1
+                                serp_stats["errors"] += 1
                         if (
                             serp_stats["requests"] >= settings.SERPAPI_MAX_REQUESTS_PER_RUN
                             or requests_made >= settings.MAX_REQUESTS_PER_RUN
                         ):
                             break
-                        requests_made += 1
-                        serp_stats["requests"] += 1
-                        res = fetch_serpapi_google_flights_quotes(
-                            route.origin_iata,
-                            route.destination_iata,
-                            dep_date,
-                            api_key=settings.SERPAPI_KEY,
-                            direct_only=settings.TRAVELPAYOUTS_DIRECT_ONLY,
-                            client=client,
-                        )
-                        status = res.get("status")
-                        if status == "provider_error":
-                            error_count += 1
-                            serp_stats["errors"] += 1
-                            continue
-                        if status != "ok" or not res.get("cheapest"):
-                            empty_responses += 1
-                            serp_stats["empty"] += 1
-                            continue
-                        try:
-                            saved, dup, alerts = _persist_quote_and_check_alerts(
-                                db, route.id, res["cheapest"], dep_date, run_id=run.id
-                            )
-                            if saved:
-                                saved_count += 1
-                                serp_stats["saved"] += 1
-                            elif dup:
-                                duplicates_skipped += 1
-                                serp_stats["duplicates"] += 1
-                            triggered_alerts += alerts
-                        except ValueError:
-                            error_count += 1
-                            serp_stats["errors"] += 1
-                    if (
-                        serp_stats["requests"] >= settings.SERPAPI_MAX_REQUESTS_PER_RUN
-                        or requests_made >= settings.MAX_REQUESTS_PER_RUN
-                    ):
-                        break
-            tier_details["serpapi_google_flights"] = serp_stats
+                tier_details["serpapi_google_flights"] = serp_stats
 
-        if requests_made == 0:
+        serp_skipped_today = (
+            tier_details.get("serpapi_google_flights", {}).get("skipped_reason")
+            == "already_collected_today"
+        )
+        if requests_made == 0 and not serp_skipped_today:
             run.status = "skipped_no_token"
         elif error_count > 0 and saved_count == 0 and duplicates_skipped == 0 and empty_responses == 0:
             run.status = "failed"

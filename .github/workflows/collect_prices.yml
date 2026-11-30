@@ -2,8 +2,9 @@ name: Collect KZ Airfare Prices
 
 on:
   schedule:
-    # 09:00 and 21:00 Asia/Almaty (UTC+5)
-    - cron: '0 4,16 * * *'
+    # Off-peak minute (:23) every 6 hours: 09:23, 15:23, 21:23, 03:23 Asia/Almaty (UTC+5).
+    # SerpApi is guarded in DB to run at most once per UTC day even across backup slots.
+    - cron: '23 4,10,16,22 * * *'
   workflow_dispatch:
     inputs:
       mode:
@@ -15,6 +16,11 @@ on:
           - hybrid
           - travelpayouts
           - serpapi
+      force_serpapi:
+        description: 'Allow SerpApi even if already collected today (UTC)'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -58,17 +64,15 @@ jobs:
 
           SELECTED_MODE="${{ inputs.mode }}"
           if [ -z "$SELECTED_MODE" ]; then
-            UTC_HOUR=$(date -u +%-H)
-            # Run live SerpApi benchmark once daily on the morning slot (<= 8 req/day = 240/mo),
-            # and Travelpayouts-only on the evening slot to stay within SerpApi's 250/mo free tier.
-            if [ "$UTC_HOUR" -lt 12 ]; then
-              SELECTED_MODE="hybrid"
-            else
-              SELECTED_MODE="travelpayouts"
-            fi
+            SELECTED_MODE="hybrid"
           fi
 
-          python -m app.cli collect --mode "$SELECTED_MODE" --summary-markdown run_summary.md
+          FORCE_FLAG=""
+          if [ "${{ inputs.force_serpapi }}" = "true" ]; then
+            FORCE_FLAG="--force-serpapi"
+          fi
+
+          python -m app.cli collect --mode "$SELECTED_MODE" $FORCE_FLAG --summary-markdown run_summary.md
           cat run_summary.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload fallback SQLite snapshot
