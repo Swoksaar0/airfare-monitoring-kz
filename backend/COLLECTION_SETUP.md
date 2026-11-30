@@ -23,7 +23,24 @@
    - `DATABASE_URL` — строка подключения к Neon / Supabase (если не указывать, GitHub Actions сохранит файл `collected_airfares.sqlite3` в Artifacts на 90 дней).
    - `TRAVELPAYOUTS_TOKEN` — ваш токен Travelpayouts.
    - `SERPAPI_KEY` — ваш ключ SerpApi (опционально).
-4. **Проверка:** во вкладке **Actions** выберите workflow **Collect KZ Airfare Prices** и нажмите **Run workflow**. После этого он будет автоматически запускаться сам в **09:00 и 21:00 по времени Астаны**.
+4. **Проверка:** во вкладке **Actions** выберите workflow **Collect KZ Airfare Prices** и нажмите **Run workflow**.
+
+---
+
+## Надёжный планировщик через Neon Cron Trigger + Neon Function
+
+В публичных репозиториях GitHub Actions встроенный `on: schedule` может пропускать или сильно задерживать запуски, поэтому регулярное расписание вынесено в **Neon Functions + Function Triggers** (`neon.ts`, `functions/dispatch.ts`):
+
+- **Как работает:** Neon Cron Trigger `collect-schedule` (`23 4,10,16,22 * * *` UTC → **09:23, 15:23, 21:23, 03:23 Asia/Almaty**) каждые 6 часов отправляет подписанный вызов на `/trigger` функции `airfarecron` (`functions/dispatch.ts`). Функция проверяет доставку через `parseTriggerDelivery` и вызывает GitHub REST API (`workflow_dispatch`) для `.github/workflows/collect_prices.yml` (`mode=hybrid`). Python-сборщик, квоты и публичная история запусков остаются едиными в GitHub Actions.
+- **Секрет в локальном `.env.local` (не коммитится):** создайте GitHub Fine-Grained PAT с доступом только к репозиторию `Swoksaar0/airfare-monitoring-kz` и правом **Actions: Read and write**, добавьте в корневой `.env.local`:
+  ```env
+  GITHUB_DISPATCH_TOKEN=github_pat_...
+  ```
+- **Деплой и просмотр логов (из корня репозитория):**
+  ```powershell
+  neon deploy --env .env.local
+  neon logs query --source function --since 1h
+  ```
 
 ---
 

@@ -1,9 +1,12 @@
 {
+  "type": "module",
   "scripts": {
-    "build": "node --check neon.ts"
+    "build": "node --check neon.ts && node --check functions/dispatch.ts",
+    "test": "node --test functions/dispatch.test.ts"
   },
   "dependencies": {
     "@neon/config": "^1.14.8",
-    "@neon/env": "^2.1.11"
+    "@neon/env": "^2.1.11",
+    "@neon/functions": "^0.11.0"
   }
 }
