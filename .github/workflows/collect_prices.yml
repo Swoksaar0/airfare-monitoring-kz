@@ -1,13 +1,8 @@
 name: Collect KZ Airfare Prices
 
 on:
-  schedule:
-    # Off-peak minute (:23) every 6 hours: 09:23, 15:23, 21:23, 03:23 Asia/Almaty (UTC+5).
-    # SerpApi is guarded in DB to run at most once per UTC day across all slots.
-    - cron: '23 4 * * *'
-    - cron: '23 10 * * *'
-    - cron: '23 16 * * *'
-    - cron: '23 22 * * *'
+  # Automated schedule (23 4,10,16,22 * * * UTC) is managed by Neon Cron Trigger
+  # (`collect-schedule` in neon.ts -> functions/dispatch.ts) via workflow_dispatch.
   workflow_dispatch:
     inputs:
       mode:
