@@ -4,6 +4,7 @@ import hashlib
 import json
 from typing import Optional
 import httpx
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -35,7 +36,13 @@ DEFAULT_KZ_ROUTES = [
 ]
 
 
-def seed_initial_routes(db: Session) -> int:
+def _lock_collection(db: Session) -> None:
+    if db.get_bind().dialect.name == "postgresql":
+        db.execute(text("SELECT pg_advisory_xact_lock(217202621)"))
+
+
+def seed_initial_routes(db: Session, *, commit: bool = True) -> int:
+    _lock_collection(db)
     added = 0
     for orig_code, orig_city, dest_code, dest_city in DEFAULT_KZ_ROUTES:
         exists = (
@@ -53,7 +60,10 @@ def seed_initial_routes(db: Session) -> int:
                 )
             )
             added += 1
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
     return added
 
 
@@ -479,6 +489,7 @@ def _persist_quote_batched(
 
 def collect_prices_for_active_routes(db: Session, days_ahead: int = 7) -> dict:
     """Collect one target date across active routes under a finite request budget."""
+    _lock_collection(db)
     routes = db.query(Route).filter_by(is_active=True).all()
     target_date = date.today() + timedelta(days=days_ahead)
 
@@ -562,7 +573,7 @@ def run_automated_collection(
     force_serpapi: bool = False,
 ) -> dict:
     """Run automated multi-tier collection (Travelpayouts monthly matrix + SerpApi live cohorts)."""
-    seed_initial_routes(db)
+    seed_initial_routes(db, commit=False)
     routes = db.query(Route).filter_by(is_active=True).order_by(Route.id.asc()).all()
     now_utc = utcnow_naive()
     today = now_utc.date()
