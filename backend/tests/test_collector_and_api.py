@@ -310,7 +310,7 @@ class DemoIsolationTests(unittest.TestCase):
         with TestClient(app) as client:
             for fresh in (True, False):
                 response = client.get(f"/api/v1/routes/{self.rid}/history",
-                                      params={"only_fresh": fresh})
+                                      params={"only_fresh": fresh, "departure_date": self.target.isoformat()})
                 self.assertEqual(response.status_code, 200)
                 self.assertEqual([r["price_kzt"] for r in response.json()], [24000])
             response = client.get(f"/api/v1/routes/{self.rid}/analytics",
@@ -727,6 +727,52 @@ class AnalyticsFreshnessTests(unittest.TestCase):
 class ApiEndpointTests(unittest.TestCase):
     def setUp(self):
         _reset_database()
+
+    def test_history_and_analytics_require_departure_date(self):
+        target = date.today() + timedelta(days=7)
+        other_date = target + timedelta(days=1)
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        with TestClient(app) as client:
+            routes = client.get("/api/v1/routes").json()
+            rid, other_rid = routes[0]["id"], routes[1]["id"]
+            with SessionLocal() as db:
+                for route_id, dep, price in (
+                    (rid, target, 24000),
+                    (rid, other_date, 31000),
+                    (other_rid, target, 42000),
+                ):
+                    db.add(PriceSnapshot(
+                        route_id=route_id, departure_date=dep, price_kzt=price,
+                        source_found_at=now, collected_at=now, is_fresh=True,
+                        days_before_departure=(dep - date.today()).days,
+                    ))
+                db.commit()
+            for endpoint in ("history", "analytics"):
+                path = f"/api/v1/routes/{rid}/{endpoint}"
+                for params in ({}, {"departure_date": "2026-02-30"}, {"departure_date": ""}):
+                    with self.subTest(endpoint=endpoint, params=params):
+                        self.assertEqual(client.get(path, params=params).status_code, 422)
+            for fresh in ("true", "false"):
+                response = client.get(f"/api/v1/routes/{rid}/history", params={
+                    "departure_date": target.isoformat(), "only_fresh": fresh,
+                })
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(len(response.json()), 1)
+                self.assertEqual(response.json()[0]["price_kzt"], 24000)
+                self.assertEqual(response.json()[0]["route_id"], rid)
+                self.assertEqual(response.json()[0]["departure_date"], target.isoformat())
+            response = client.get(f"/api/v1/routes/{rid}/analytics", params={
+                "departure_date": target.isoformat(),
+            })
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()["total_observations"], 1)
+            self.assertEqual(response.json()["current_min_price_kzt"], 24000)
+            self.assertEqual(response.json()["price_assessment"], "INSUFFICIENT_DATA")
+            empty = client.get(f"/api/v1/routes/{rid}/history", params={
+                "departure_date": (other_date + timedelta(days=1)).isoformat(),
+            })
+            self.assertEqual(empty.status_code, 200)
+            self.assertEqual(empty.json(), [])
 
     def test_collect_auth_and_history_date_isolation_and_alerts(self):
         target1 = date.today() + timedelta(days=7)

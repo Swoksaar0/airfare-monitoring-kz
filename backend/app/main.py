@@ -112,7 +112,7 @@ def list_collection_runs(
 )
 def get_route_price_history(
     route_id: int,
-    departure_date: Optional[date] = Query(default=None, description="Фильтр по дате вылета"),
+    departure_date: date = Query(..., description="Фильтр по дате вылета"),
     only_fresh: bool = Query(True, description="Фильтровать устаревший кеш"),
     db: Session = Depends(get_db),
 ):
@@ -120,9 +120,9 @@ def get_route_price_history(
     if not route:
         raise HTTPException(status_code=404, detail="Route not found")
 
-    query = db.query(PriceSnapshot).filter_by(route_id=route_id, is_demo=False)
-    if departure_date is not None:
-        query = query.filter(PriceSnapshot.departure_date == departure_date)
+    query = db.query(PriceSnapshot).filter_by(
+        route_id=route_id, departure_date=departure_date, is_demo=False
+    )
     now = utcnow_naive()
     if only_fresh:
         query = query.filter(
@@ -145,7 +145,7 @@ def get_route_price_history(
 )
 def get_route_analytics(
     route_id: int,
-    departure_date: date = Query(default_factory=lambda: date.today() + timedelta(days=7)),
+    departure_date: date = Query(...),
     db: Session = Depends(get_db),
 ):
     route = db.query(Route).filter_by(id=route_id).first()
