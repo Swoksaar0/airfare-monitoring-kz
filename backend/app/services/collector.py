@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 from app.config import settings
 from app.models import CollectionRun, PriceAlert, PriceSnapshot, Route, utcnow_naive
 from app.money import validate_quote_price
+from app.services.providers.responses import provider_failure, travelpayouts_data
 from app.services.providers.serpapi_flights import fetch_serpapi_google_flights_quotes
 from app.services.schedule_plan import (
     ANCHOR_ROUTE_PAIRS,
@@ -200,15 +201,12 @@ def fetch_route_price_from_api(origin: str, destination: str, dep_date: date) ->
             resp = client.get(TRAVELPAYOUTS_PRICES_URL, params=params)
             resp.raise_for_status()
             payload = resp.json(parse_float=Decimal)
-    except Exception as exc:
-        return {
-            "status": "provider_error",
-            "provider": "travelpayouts",
-            "is_synthetic": False,
-            "error": str(exc),
-        }
+    except (httpx.HTTPError, ValueError) as exc:
+        return provider_failure("travelpayouts", exc)
 
-    data = payload.get("data") or []
+    data, failure = travelpayouts_data(payload)
+    if failure is not None:
+        return failure
     if not data:
         return {
             "status": "no_offer",
@@ -225,6 +223,10 @@ def fetch_route_price_from_api(origin: str, destination: str, dep_date: date) ->
             "is_synthetic": False,
             "error": "Mismatched route or missing price in provider response",
         }
+    try:
+        quote["price"] = validate_quote_price(quote["price"])
+    except ValueError:
+        return provider_failure("travelpayouts", status="invalid_payload", reason="Invalid quote price")
     quote["status"] = "ok"
     return quote
 
@@ -265,16 +267,12 @@ def fetch_travelpayouts_month_quotes(
                 resp = local_client.get(TRAVELPAYOUTS_PRICES_URL, params=params)
         resp.raise_for_status()
         payload = resp.json(parse_float=Decimal)
-    except Exception as exc:
-        return {
-            "status": "provider_error",
-            "provider": "travelpayouts",
-            "quotes": [],
-            "error": str(exc),
-            "is_synthetic": False,
-        }
+    except (httpx.HTTPError, ValueError) as exc:
+        return provider_failure("travelpayouts", exc)
 
-    data = payload.get("data") or []
+    data, failure = travelpayouts_data(payload)
+    if failure is not None:
+        return failure
     if not data:
         return {
             "status": "no_offer",
