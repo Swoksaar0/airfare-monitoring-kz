@@ -23,7 +23,7 @@ def evaluate_route_price(db: Session, route_id: int, dep_date: date) -> RouteAna
     route = db.query(Route).filter_by(id=route_id).first()
     snapshots = (
         db.query(PriceSnapshot)
-        .filter_by(route_id=route_id, departure_date=dep_date, is_fresh=True)
+        .filter_by(route_id=route_id, departure_date=dep_date, is_fresh=True, is_demo=False)
         .order_by(PriceSnapshot.collected_at.asc())
         .all()
     )

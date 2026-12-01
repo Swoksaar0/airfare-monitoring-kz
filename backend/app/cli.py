@@ -114,9 +114,10 @@ def cmd_status() -> dict:
     Base.metadata.create_all(bind=get_migration_engine())
     with SessionLocal() as db:
         routes_count = db.query(func.count(Route.id)).scalar() or 0
-        snapshots_count = db.query(func.count(PriceSnapshot.id)).scalar() or 0
+        snapshots_count = db.query(func.count(PriceSnapshot.id)).filter_by(is_demo=False).scalar() or 0
         cohort_count = (
             db.query(PriceSnapshot.route_id, PriceSnapshot.departure_date)
+            .filter_by(is_demo=False)
             .distinct()
             .count()
         )

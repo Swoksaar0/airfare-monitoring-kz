@@ -104,7 +104,7 @@ def _clean_optional_str(value: object, upper: bool = False, max_len: Optional[in
 
 
 def normalize_and_validate_quote(raw_item: dict, target_date: date) -> dict:
-    if raw_item.get("is_synthetic"):
+    if raw_item.get("is_synthetic") or raw_item.get("is_demo"):
         raise ValueError("Synthetic quotes are not allowed in real observation normalization")
 
     price_kzt = validate_quote_price(raw_item.get("price"))
@@ -369,7 +369,7 @@ def _evaluate_alerts_for_snapshot(db: Session, snapshot: PriceSnapshot) -> int:
 
 
 def _is_cached_duplicate(latest: Optional[PriceSnapshot], normalized: dict) -> bool:
-    if latest is None:
+    if latest is None or latest.is_demo:
         return False
     same_offer = (
         round(float(latest.price_kzt), 2) == round(float(normalized["price_kzt"]), 2)
@@ -396,6 +396,8 @@ def _persist_quote_and_check_alerts(
     obs_key = _compute_observation_key(route_id, normalized)
 
     existing = db.query(PriceSnapshot).filter_by(observation_key=obs_key).first()
+    if existing is not None and existing.is_demo:
+        raise ValueError("Observation key conflicts with a demo snapshot")
 
     # For cached responses lacking an explicit source timestamp (e.g. Travelpayouts v3),
     # avoid recording identical unchanged cache hits within the cache freshness window.
@@ -406,6 +408,7 @@ def _persist_quote_and_check_alerts(
                 route_id=route_id,
                 departure_date=target_date,
                 provider=normalized["provider"],
+                is_demo=False,
             )
             .order_by(PriceSnapshot.collected_at.desc())
             .first()
@@ -447,6 +450,8 @@ def _persist_quote_batched(
     slot = (route_id, target_date, normalized["provider"])
 
     existing = by_obs_key.get(obs_key)
+    if existing is not None and existing.is_demo:
+        raise ValueError("Observation key conflicts with a demo snapshot")
     if existing is None and normalized["source_found_at"] is None and normalized["is_cached"]:
         latest = latest_by_slot.get(slot)
         if _is_cached_duplicate(latest, normalized):
@@ -580,7 +585,8 @@ def run_automated_collection(
     for snap in existing_snapshots:
         if snap.observation_key:
             by_obs_key[snap.observation_key] = snap
-        latest_by_slot[(snap.route_id, snap.departure_date, snap.provider)] = snap
+        if not snap.is_demo:
+            latest_by_slot[(snap.route_id, snap.departure_date, snap.provider)] = snap
 
     active_alerts = (
         db.query(PriceAlert)
@@ -678,6 +684,7 @@ def run_automated_collection(
                 db.query(PriceSnapshot.id)
                 .filter(
                     PriceSnapshot.provider == "serpapi_google_flights",
+                    PriceSnapshot.is_demo.is_(False),
                     PriceSnapshot.collected_at >= day_start_utc,
                 )
                 .first()

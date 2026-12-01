@@ -35,6 +35,9 @@ from app.services.collector import (  # noqa: E402
     fetch_route_price_from_api,
     normalize_and_validate_quote,
     _evaluate_alerts_list,
+    _persist_quote_and_check_alerts,
+    _persist_quote_batched,
+    _compute_observation_key,
     run_automated_collection,
     seed_initial_routes,
 )
@@ -278,6 +281,94 @@ class ProviderFailureTests(unittest.TestCase):
                 self.assertEqual(result["snapshots_saved"], 0)
                 self.assertEqual(result["empty_responses"], 0)
                 self.assertEqual(db.query(PriceSnapshot).count(), 0)
+
+
+class DemoIsolationTests(unittest.TestCase):
+    def setUp(self):
+        _reset_database()
+        self.now = datetime.now(timezone.utc).replace(tzinfo=None)
+        self.target = self.now.date() + timedelta(days=7)
+        with SessionLocal() as db:
+            self.rid = db.query(Route).order_by(Route.id).first().id
+
+    def test_demo_rows_are_excluded_from_history_analytics_and_status(self):
+        with SessionLocal() as db:
+            db.add_all([
+                PriceSnapshot(route_id=self.rid, departure_date=self.target,
+                              price_kzt=24000, is_demo=False, is_fresh=True,
+                              source_found_at=self.now, collected_at=self.now,
+                              days_before_departure=7),
+                PriceSnapshot(route_id=self.rid, departure_date=self.target,
+                              price_kzt=100, is_demo=True, is_fresh=True,
+                              source_found_at=self.now, collected_at=self.now + timedelta(seconds=1),
+                              days_before_departure=7),
+                PriceSnapshot(route_id=self.rid, departure_date=self.target + timedelta(days=1),
+                              price_kzt=100, is_demo=True, is_fresh=True,
+                              days_before_departure=8),
+            ])
+            db.commit()
+        with TestClient(app) as client:
+            for fresh in (True, False):
+                response = client.get(f"/api/v1/routes/{self.rid}/history",
+                                      params={"only_fresh": fresh})
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual([r["price_kzt"] for r in response.json()], [24000])
+            response = client.get(f"/api/v1/routes/{self.rid}/analytics",
+                                  params={"departure_date": self.target.isoformat()})
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()["current_min_price_kzt"], 24000)
+            self.assertEqual(response.json()["total_observations"], 1)
+        status = cli.cmd_status()
+        self.assertEqual(status["snapshots_count"], 1)
+        self.assertEqual(status["distinct_route_date_cohorts"], 1)
+
+    def test_synthetic_quotes_cannot_be_persisted_or_trigger_alerts(self):
+        with SessionLocal() as db:
+            for flag in ("is_synthetic", "is_demo"):
+                raw = {"price": 100, flag: True}
+                with self.assertRaises(ValueError):
+                    _persist_quote_and_check_alerts(db, self.rid, raw, self.target)
+                with self.assertRaises(ValueError):
+                    _persist_quote_batched(db, self.rid, raw, self.target, None, {}, {}, {})
+            alert = PriceAlert(route_id=self.rid, departure_date=self.target, threshold_kzt=20000)
+            demo = PriceSnapshot(price_kzt=100, is_demo=True, is_fresh=True, source_found_at=self.now)
+            self.assertEqual(_evaluate_alerts_list([alert], demo), 0)
+            self.assertIsNone(alert.last_notified_price_kzt)
+            self.assertEqual(db.query(PriceSnapshot).count(), 0)
+
+    def test_legacy_demo_does_not_suppress_real_cached_quote(self):
+        raw = {"price": 24000, "provider": "travelpayouts", "is_cached": True}
+        with SessionLocal() as db:
+            demo = PriceSnapshot(route_id=self.rid, departure_date=self.target,
+                                 price_kzt=24000, is_demo=True, is_fresh=True,
+                                 collected_at=self.now, days_before_departure=7)
+            db.add(demo)
+            db.commit()
+            result = _persist_quote_and_check_alerts(db, self.rid, raw, self.target)
+            self.assertEqual(result, (True, False, 0))
+            db.commit()
+            self.assertEqual(demo.seen_count, 1)
+            self.assertEqual(db.query(PriceSnapshot).filter_by(is_demo=False).count(), 1)
+            slot = (self.rid, self.target, "travelpayouts")
+            result = _persist_quote_batched(db, self.rid, raw, self.target, None, {}, {slot: demo}, {})
+            self.assertEqual(result, (True, False, 0))
+            db.rollback()
+
+    def test_demo_key_collision_is_not_counted_as_real_observation(self):
+        raw = {"price": 24000, "found_at": self.now.isoformat() + "Z"}
+        normalized = normalize_and_validate_quote(raw, self.target)
+        key = _compute_observation_key(self.rid, normalized)
+        normalized["is_demo"] = True
+        with SessionLocal() as db:
+            demo = PriceSnapshot(route_id=self.rid, observation_key=key, **normalized)
+            db.add(demo)
+            db.commit()
+            with self.assertRaises(ValueError):
+                _persist_quote_and_check_alerts(db, self.rid, raw, self.target)
+            with self.assertRaises(ValueError):
+                _persist_quote_batched(db, self.rid, raw, self.target, None, {key: demo}, {}, {})
+            self.assertEqual(demo.seen_count, 1)
+            self.assertEqual(db.query(PriceSnapshot).filter_by(is_demo=False).count(), 0)
 
 
 class CollectorAndDeduplicationTests(unittest.TestCase):

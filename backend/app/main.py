@@ -119,7 +119,7 @@ def get_route_price_history(
     if not route:
         raise HTTPException(status_code=404, detail="Route not found")
 
-    query = db.query(PriceSnapshot).filter_by(route_id=route_id)
+    query = db.query(PriceSnapshot).filter_by(route_id=route_id, is_demo=False)
     if departure_date is not None:
         query = query.filter(PriceSnapshot.departure_date == departure_date)
     if only_fresh:
