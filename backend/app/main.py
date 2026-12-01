@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.database import Base, SessionLocal, get_db, get_migration_engine
-from app.models import CollectionRun, PriceAlert, PriceSnapshot, Route
+from app.models import CollectionRun, PriceAlert, PriceSnapshot, Route, utcnow_naive
 from app.schemas import (
     AlertCreate,
     AlertOut,
@@ -19,6 +19,7 @@ from app.schemas import (
 )
 from app.services.analytics import evaluate_route_price
 from app.services.collector import (
+    _source_time_is_fresh,
     collect_prices_for_active_routes,
     run_automated_collection,
     seed_initial_routes,
@@ -122,9 +123,19 @@ def get_route_price_history(
     query = db.query(PriceSnapshot).filter_by(route_id=route_id, is_demo=False)
     if departure_date is not None:
         query = query.filter(PriceSnapshot.departure_date == departure_date)
+    now = utcnow_naive()
     if only_fresh:
-        query = query.filter_by(is_fresh=True)
-    return query.order_by(PriceSnapshot.collected_at.asc()).all()
+        query = query.filter(
+            PriceSnapshot.is_fresh.is_(True),
+            PriceSnapshot.source_found_at >= now - timedelta(hours=settings.CACHE_FRESHNESS_HOURS),
+            PriceSnapshot.source_found_at <= now,
+        )
+    return [
+        PriceSnapshotOut.model_validate(snapshot).model_copy(update={
+            "is_fresh": snapshot.is_fresh and _source_time_is_fresh(snapshot.source_found_at, now),
+        })
+        for snapshot in query.order_by(PriceSnapshot.collected_at.asc(), PriceSnapshot.id.asc()).all()
+    ]
 
 
 @app.get(

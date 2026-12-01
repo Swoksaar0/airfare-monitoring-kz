@@ -48,6 +48,12 @@ class RouteAnalyticsOut(BaseModel):
     expected_price_linear_kzt: Optional[float]
     price_assessment: str
     total_observations: int
+    latest_observed_price_kzt: Optional[float] = None
+    latest_observed_at: Optional[datetime] = None
+    latest_observed_provider: Optional[str] = None
+    latest_observed_is_fresh: bool = False
+    observed_historical_median_kzt: Optional[float] = None
+    observed_total_observations: int = 0
 
 
 class AlertCreate(BaseModel):

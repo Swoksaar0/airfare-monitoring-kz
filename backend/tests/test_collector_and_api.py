@@ -655,6 +655,75 @@ class SerpApiAdapterTests(unittest.TestCase):
             self.assertEqual(forced["tiers"]["serpapi_google_flights"]["requests"], 2)
 
 
+class AnalyticsFreshnessTests(unittest.TestCase):
+    def setUp(self):
+        _reset_database()
+        self.now = datetime.now(timezone.utc).replace(tzinfo=None)
+        self.target = self.now.date() + timedelta(days=7)
+        with SessionLocal() as db:
+            self.rid = db.query(Route).order_by(Route.id).first().id
+
+    def add_snapshot(self, price, collected_at, source_found_at=None, **kwargs):
+        with SessionLocal() as db:
+            db.add(PriceSnapshot(route_id=self.rid, departure_date=self.target,
+                                 price_kzt=price, collected_at=collected_at,
+                                 source_found_at=source_found_at, days_before_departure=7,
+                                 **kwargs))
+            db.commit()
+
+    def test_history_rechecks_source_time_without_changing_database(self):
+        self.add_snapshot(20000, self.now - timedelta(minutes=3), is_fresh=True)
+        self.add_snapshot(21000, self.now - timedelta(minutes=2),
+                          self.now - timedelta(hours=settings.CACHE_FRESHNESS_HOURS + 1), is_fresh=True)
+        self.add_snapshot(22000, self.now - timedelta(minutes=1),
+                          self.now + timedelta(hours=1), is_fresh=True)
+        self.add_snapshot(23000, self.now, self.now, is_fresh=True)
+        with TestClient(app) as client:
+            path = f"/api/v1/routes/{self.rid}/history"
+            params = {"departure_date": self.target.isoformat()}
+            strict = client.get(path, params=params).json()
+            self.assertEqual([row["price_kzt"] for row in strict], [23000])
+            all_rows = client.get(path, params={**params, "only_fresh": False}).json()
+            self.assertEqual([row["is_fresh"] for row in all_rows], [False, False, False, True])
+        with SessionLocal() as db:
+            self.assertEqual(db.query(PriceSnapshot).filter_by(is_fresh=True).count(), 4)
+
+    def test_cached_only_analytics_exposes_observations_without_current_price(self):
+        self.add_snapshot(24000, self.now - timedelta(hours=2), is_fresh=False)
+        self.add_snapshot(20000, self.now, is_fresh=True)
+        self.add_snapshot(100, self.now, is_fresh=True, is_demo=True)
+        with TestClient(app) as client:
+            response = client.get(f"/api/v1/routes/{self.rid}/analytics",
+                                  params={"departure_date": self.target.isoformat()})
+        self.assertEqual(response.status_code, 200)
+        result = response.json()
+        self.assertIsNone(result["current_min_price_kzt"])
+        self.assertIsNone(result["historical_median_kzt"])
+        self.assertEqual(result["price_assessment"], "INSUFFICIENT_DATA")
+        self.assertEqual(result["total_observations"], 0)
+        self.assertEqual(result["latest_observed_price_kzt"], 20000)
+        self.assertEqual(result["observed_historical_median_kzt"], 24000)
+        self.assertEqual(result["observed_total_observations"], 2)
+        self.assertFalse(result["latest_observed_is_fresh"])
+        self.assertEqual(result["latest_observed_provider"], "travelpayouts")
+
+    def test_verified_and_unverified_analytics_stay_distinct(self):
+        prior = self.now - timedelta(hours=2)
+        self.add_snapshot(25000, prior, prior, is_fresh=True, provider="serpapi_google_flights")
+        self.add_snapshot(22000, self.now - timedelta(hours=1), self.now - timedelta(hours=1),
+                          is_fresh=True, provider="serpapi_google_flights")
+        self.add_snapshot(19000, self.now, is_fresh=False)
+        with TestClient(app) as client:
+            result = client.get(f"/api/v1/routes/{self.rid}/analytics",
+                                params={"departure_date": self.target.isoformat()}).json()
+        self.assertEqual(result["current_min_price_kzt"], 22000)
+        self.assertEqual(result["historical_median_kzt"], 25000)
+        self.assertEqual(result["total_observations"], 2)
+        self.assertEqual(result["latest_observed_price_kzt"], 19000)
+        self.assertFalse(result["latest_observed_is_fresh"])
+        self.assertEqual(result["observed_total_observations"], 3)
+
+
 class ApiEndpointTests(unittest.TestCase):
     def setUp(self):
         _reset_database()
