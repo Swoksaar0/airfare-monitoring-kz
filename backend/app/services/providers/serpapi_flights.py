@@ -1,10 +1,13 @@
 from datetime import date, datetime, timezone
+from decimal import Decimal
 import hashlib
 import json
-import math
 import re
 from typing import Optional
 import httpx
+
+from app.money import validate_quote_price
+from app.services.providers.responses import provider_failure
 
 SERPAPI_SEARCH_URL = "https://serpapi.com/search.json"
 
@@ -99,41 +102,34 @@ def fetch_serpapi_google_flights_quotes(
             with httpx.Client(timeout=15.0) as local_client:
                 resp = local_client.get(SERPAPI_SEARCH_URL, params=params)
         resp.raise_for_status()
-        payload = resp.json()
-    except Exception as exc:
-        return {
-            "status": "provider_error",
-            "provider": "serpapi_google_flights",
-            "quotes": [],
-            "error": str(exc),
-            "is_synthetic": False,
-        }
+        payload = resp.json(parse_float=Decimal)
+    except (httpx.HTTPError, ValueError) as exc:
+        return provider_failure("serpapi_google_flights", exc)
 
-    if payload.get("error"):
-        return {
-            "status": "provider_error",
-            "provider": "serpapi_google_flights",
-            "quotes": [],
-            "error": str(payload["error"]),
-            "is_synthetic": False,
-        }
+    if not isinstance(payload, dict):
+        return provider_failure("serpapi_google_flights", status="invalid_payload", reason="Expected an object")
+    metadata = payload.get("search_metadata")
+    if payload.get("error") or (
+        isinstance(metadata, dict) and metadata.get("status") not in (None, "Success")
+    ):
+        return provider_failure("serpapi_google_flights", reason="Provider reported unsuccessful search")
 
-    itineraries = []
-    for bucket in ("best_flights", "other_flights"):
-        items = payload.get(bucket)
-        if isinstance(items, list):
-            itineraries.extend(items)
+    buckets = [payload[key] for key in ("best_flights", "other_flights") if key in payload]
+    if not buckets or any(not isinstance(items, list) for items in buckets):
+        return provider_failure("serpapi_google_flights", status="invalid_payload", reason="Expected flight lists")
+    itineraries = [item for items in buckets for item in items]
 
     observed_at = datetime.now(timezone.utc).isoformat()
     parsed_quotes: list[dict] = []
+    invalid_prices = 0
 
     for itinerary in itineraries:
         if not isinstance(itinerary, dict):
             continue
-        raw_price = itinerary.get("price")
-        if isinstance(raw_price, bool) or not isinstance(raw_price, (int, float)):
-            continue
-        if not math.isfinite(float(raw_price)) or float(raw_price) <= 0:
+        try:
+            price = validate_quote_price(itinerary.get("price"))
+        except ValueError:
+            invalid_prices += 1
             continue
 
         legs = itinerary.get("flights")
@@ -162,7 +158,7 @@ def fetch_serpapi_google_flights_quotes(
 
         parsed_quotes.append(
             {
-                "price": float(raw_price),
+                "price": price,
                 "currency": "KZT",
                 "airline": airline_code,
                 "flight_number": flight_number,
@@ -178,7 +174,8 @@ def fetch_serpapi_google_flights_quotes(
 
     if not parsed_quotes:
         return {
-            "status": "no_offer",
+            "status": "invalid_payload" if invalid_prices else "no_offer",
+            "invalid_prices": invalid_prices,
             "provider": "serpapi_google_flights",
             "quotes": [],
             "is_synthetic": False,
@@ -189,6 +186,7 @@ def fetch_serpapi_google_flights_quotes(
         "status": "ok",
         "provider": "serpapi_google_flights",
         "quotes": parsed_quotes,
+        "invalid_prices": invalid_prices,
         "cheapest": parsed_quotes[0],
         "is_synthetic": False,
     }
