@@ -1,5 +1,5 @@
 from datetime import date, datetime
-import math
+from decimal import Decimal, InvalidOperation
 from typing import Optional
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -60,7 +60,7 @@ class AlertCreate(BaseModel):
     device_token: str = Field(..., min_length=1, max_length=255, description="FCM-токен мобильного устройства")
     route_id: int = Field(..., ge=1)
     departure_date: date
-    threshold_kzt: float = Field(..., gt=0, description="Порог цены в тенге")
+    threshold_kzt: Decimal = Field(..., gt=0, description="Порог цены в тенге")
 
     @field_validator("device_token")
     @classmethod
@@ -70,12 +70,22 @@ class AlertCreate(BaseModel):
             raise ValueError("device_token must not be blank")
         return cleaned
 
-    @field_validator("threshold_kzt")
+    @field_validator("threshold_kzt", mode="before")
     @classmethod
-    def validate_threshold_finite(cls, value: float) -> float:
-        if not math.isfinite(value) or value <= 0:
-            raise ValueError("threshold_kzt must be positive and finite")
-        return value
+    def validate_threshold_finite(cls, value: object) -> Decimal:
+        if isinstance(value, bool):
+            raise ValueError("Invalid threshold")
+        try:
+            amount = Decimal(str(value))
+            if not amount.is_finite():
+                raise ValueError("Invalid threshold")
+            if not Decimal("0.01") <= amount <= Decimal("9999999999.99"):
+                raise ValueError("Threshold outside allowed range")
+            if amount != amount.quantize(Decimal("0.01")):
+                raise ValueError("Threshold has fractional minor units")
+            return amount
+        except (InvalidOperation, TypeError) as exc:
+            raise ValueError("Invalid threshold") from exc
 
     @field_validator("departure_date")
     @classmethod
