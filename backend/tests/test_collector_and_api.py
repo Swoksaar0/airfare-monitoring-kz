@@ -28,6 +28,8 @@ from app.models import CollectionRun, PriceAlert, PriceSnapshot, Route  # noqa: 
 from app import cli  # noqa: E402
 from app.services.collector import (  # noqa: E402
     collect_prices_for_active_routes,
+    normalize_and_validate_quote,
+    _evaluate_alerts_list,
     run_automated_collection,
     seed_initial_routes,
 )
@@ -72,6 +74,47 @@ class SchedulePlanTests(unittest.TestCase):
         targets = build_target_dates(date(2026, 11, 30), include_rolling=True, weeks_ahead=4)
         self.assertEqual(targets, sorted(set(targets)))
         self.assertIn(date(2026, 12, 7), targets)
+
+
+class SourceTimeTests(unittest.TestCase):
+    def test_unknown_or_invalid_source_time_is_not_fresh(self):
+        now = datetime(2026, 11, 30, 10, 0)
+        for value in (None, "", "invalid", "2026-11-30", "2026-11-30T09:00:00"):
+            with self.subTest(value=value), patch("app.services.collector.utcnow_naive", return_value=now):
+                quote = normalize_and_validate_quote(
+                    {"price": 20000, "found_at": value, "provider_fresh_window_hours": 1},
+                    now.date() + timedelta(days=7),
+                )
+                self.assertIsNone(quote["source_found_at"])
+                self.assertFalse(quote["is_fresh"])
+
+    def test_explicit_source_time_is_normalized_and_checked(self):
+        now = datetime(2026, 11, 30, 10, 0)
+        cases = (
+            ("2026-11-30T15:00:00+05:00", True),
+            ("2026-11-30T10:00:00Z", True),
+            ("2026-11-30T10:00:01Z", False),
+            ("2026-11-28T10:00:00Z", True),
+            ("2026-11-28T09:59:59Z", False),
+        )
+        with patch.object(settings, "CACHE_FRESHNESS_HOURS", 48):
+            for value, expected in cases:
+                with self.subTest(value=value), patch("app.services.collector.utcnow_naive", return_value=now):
+                    quote = normalize_and_validate_quote(
+                        {"price": 20000, "found_at": value}, now.date() + timedelta(days=7)
+                    )
+                    self.assertEqual(quote["is_fresh"], expected)
+                    if expected and value.startswith("2026-11-30"):
+                        self.assertEqual(quote["source_found_at"], now)
+
+    def test_alerts_ignore_legacy_unverified_or_expired_source_times(self):
+        now = datetime(2026, 11, 30, 10, 0)
+        for value in (None, now + timedelta(seconds=1), now - timedelta(hours=49)):
+            with self.subTest(value=value), patch("app.services.collector.utcnow_naive", return_value=now), patch.object(settings, "CACHE_FRESHNESS_HOURS", 48):
+                snapshot = PriceSnapshot(price_kzt=20000, source_found_at=value, is_fresh=True, is_demo=False)
+                alert = PriceAlert(threshold_kzt=25000)
+                self.assertEqual(_evaluate_alerts_list([alert], snapshot), 0)
+                self.assertIsNone(alert.last_notified_at)
 
 
 class CollectorAndDeduplicationTests(unittest.TestCase):
