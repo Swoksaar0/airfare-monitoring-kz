@@ -66,6 +66,29 @@ def _parse_utc_naive(value: str) -> datetime:
     return dt
 
 
+def _parse_source_time(value: object) -> Optional[datetime]:
+    # A source timestamp must identify an unambiguous instant.
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+        if dt.tzinfo is None or dt.utcoffset() is None:
+            return None
+        return dt.astimezone(timezone.utc).replace(tzinfo=None)
+    except (ValueError, OverflowError):
+        return None
+
+
+def _source_time_is_fresh(source_time: Optional[datetime], now: datetime) -> bool:
+    if source_time is None:
+        return False
+    age = now - source_time
+    return timedelta(0) <= age <= timedelta(hours=settings.CACHE_FRESHNESS_HOURS)
+
+
 def _validate_price_kzt(raw_price: object) -> float:
     if raw_price is None or isinstance(raw_price, bool):
         raise ValueError("Invalid quote price: missing or boolean")
@@ -107,18 +130,8 @@ def normalize_and_validate_quote(raw_item: dict, target_date: date) -> dict:
         raise ValueError(f"Unsupported currency: {currency}")
 
     now = utcnow_naive()
-    found_at_raw = raw_item.get("found_at")
-    if found_at_raw not in (None, ""):
-        source_found_at: Optional[datetime] = _parse_utc_naive(str(found_at_raw))
-        age_seconds = (now - source_found_at).total_seconds()
-        if age_seconds < -5:
-            is_fresh = False
-        else:
-            is_fresh = (age_seconds / 3600.0) <= settings.CACHE_FRESHNESS_HOURS
-    else:
-        source_found_at = None
-        window = raw_item.get("provider_fresh_window_hours")
-        is_fresh = bool(window is not None and float(window) <= settings.CACHE_FRESHNESS_HOURS)
+    source_found_at = _parse_source_time(raw_item.get("found_at"))
+    is_fresh = _source_time_is_fresh(source_found_at, now)
 
     flight_dep_raw = raw_item.get("flight_departure_at")
     flight_departure_at: Optional[datetime] = (
@@ -171,7 +184,6 @@ def _travelpayouts_item_to_raw_quote(item: dict, origin: str, destination: str, 
         "found_at": item.get("found_at"),
         "flight_departure_at": item.get("departure_at"),
         "provider": "travelpayouts",
-        "provider_fresh_window_hours": 48,
         "is_cached": True,
         "is_synthetic": False,
         "raw_payload_sha256": hashlib.sha256(

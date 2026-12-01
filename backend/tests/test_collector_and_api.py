@@ -151,7 +151,7 @@ class CollectorAndDeduplicationTests(unittest.TestCase):
                 self.assertEqual(len(snapshots), 2)
                 self.assertIsNone(snapshots[0].source_found_at)
                 self.assertIsNotNone(snapshots[0].flight_departure_at)
-                self.assertTrue(snapshots[0].is_fresh)
+                self.assertFalse(snapshots[0].is_fresh)
                 self.assertTrue(snapshots[0].is_cached)
                 self.assertEqual(snapshots[0].seen_count, 1)
 
@@ -174,6 +174,7 @@ class CollectorAndDeduplicationTests(unittest.TestCase):
         utc_today = datetime.now(timezone.utc).date()
         dep_date = utc_today + timedelta(days=6)
         dep_str = dep_date.isoformat()
+        found_at = datetime.now(timezone.utc).isoformat()
 
         with SessionLocal() as db:
             routes = db.query(Route).order_by(Route.id.asc()).all()
@@ -201,6 +202,7 @@ class CollectorAndDeduplicationTests(unittest.TestCase):
                         "airline": "FS",
                         "flight_number": "7051",
                         "departure_at": f"{dep_str}T08:15:00+05:00",
+                        "found_at": found_at,
                         "transfers": 0,
                     }
                 ]
