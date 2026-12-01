@@ -1,4 +1,5 @@
 from datetime import date
+from decimal import Decimal
 import statistics
 from sqlalchemy.orm import Session
 from app.models import Route, PriceSnapshot, utcnow_naive
@@ -30,10 +31,15 @@ def evaluate_route_price(db: Session, route_id: int, dep_date: date) -> RouteAna
     )
 
     now = utcnow_naive()
-    snapshots = [
+    verified = [
         s for s in observations
-        if s.is_fresh and _source_time_is_fresh(s.source_found_at, now)
+        if s.collected_at <= now
+        and _source_time_is_fresh(s.source_found_at, s.collected_at)
     ]
+    current = next((
+        s for s in reversed(verified)
+        if s.is_fresh and _source_time_is_fresh(s.source_found_at, now)
+    ), None)
     observed = {}
     if observations:
         latest = observations[-1]
@@ -42,12 +48,16 @@ def evaluate_route_price(db: Session, route_id: int, dep_date: date) -> RouteAna
             "latest_observed_price_kzt": round(float(latest.price_kzt), 2),
             "latest_observed_at": latest.collected_at,
             "latest_observed_provider": latest.provider,
-            "latest_observed_is_fresh": latest.is_fresh and _source_time_is_fresh(latest.source_found_at, now),
+            "latest_observed_is_fresh": (
+                latest.collected_at <= now and latest.is_fresh
+                and _source_time_is_fresh(latest.source_found_at, latest.collected_at)
+                and _source_time_is_fresh(latest.source_found_at, now)
+            ),
             "observed_historical_median_kzt": round(float(statistics.median(prior)), 2) if prior else None,
             "observed_total_observations": len(observations),
         }
 
-    if not snapshots:
+    if current is None:
         return RouteAnalyticsOut(
             route_id=route.id,
             origin_iata=route.origin_iata,
@@ -61,9 +71,9 @@ def evaluate_route_price(db: Session, route_id: int, dep_date: date) -> RouteAna
             **observed,
         )
 
-    prices = [float(s.price_kzt) for s in snapshots]
-    current_price = prices[-1]
-    prior_prices = prices[:-1]
+    prior = verified[:verified.index(current)]
+    current_price = Decimal(str(current.price_kzt))
+    prior_prices = [Decimal(str(s.price_kzt)) for s in prior]
 
     if not prior_prices:
         return RouteAnalyticsOut(
@@ -80,17 +90,19 @@ def evaluate_route_price(db: Session, route_id: int, dep_date: date) -> RouteAna
         )
 
     # Compare the latest observation strictly against prior observations only.
-    median_price = float(statistics.median(prior_prices))
+    median_price = statistics.median(prior_prices)
 
-    expected_linear = median_price
+    expected_linear = float(median_price)
     if len(prior_prices) >= 2:
-        x_days = [float(s.days_before_departure) for s in snapshots[:-1]]
-        target_days = float(snapshots[-1].days_before_departure)
-        expected_linear = float(_calculate_linear_prediction(x_days, prior_prices, target_days))
+        x_days = [float(s.days_before_departure) for s in prior]
+        target_days = float(current.days_before_departure)
+        expected_linear = _calculate_linear_prediction(
+            x_days, [float(price) for price in prior_prices], target_days
+        )
 
-    if current_price <= median_price * 0.92:
+    if current_price <= median_price * Decimal("0.92"):
         assessment = "LOW"
-    elif current_price >= median_price * 1.08:
+    elif current_price >= median_price * Decimal("1.08"):
         assessment = "HIGH"
     else:
         assessment = "TYPICAL"
@@ -104,6 +116,6 @@ def evaluate_route_price(db: Session, route_id: int, dep_date: date) -> RouteAna
         historical_median_kzt=round(median_price, 2),
         expected_price_linear_kzt=round(expected_linear, 2),
         price_assessment=assessment,
-        total_observations=len(snapshots),
+        total_observations=len(prior) + 1,
         **observed,
     )

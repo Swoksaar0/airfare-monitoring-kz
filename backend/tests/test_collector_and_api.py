@@ -778,6 +778,74 @@ class AnalyticsFreshnessTests(unittest.TestCase):
         self.assertEqual(result["observed_total_observations"], 3)
 
 
+    def analytics(self):
+        with TestClient(app) as client:
+            response = client.get(f"/api/v1/routes/{self.rid}/analytics",
+                                  params={"departure_date": self.target.isoformat()})
+        self.assertEqual(response.status_code, 200)
+        return response.json()
+
+    def test_expired_verified_history_contributes_to_prior_median(self):
+        old = self.now - timedelta(hours=settings.CACHE_FRESHNESS_HOURS + 24)
+        self.add_snapshot(10000, old, old, is_fresh=False, seen_count=12)
+        self.add_snapshot(20000, self.now, self.now, is_fresh=True)
+        result = self.analytics()
+        self.assertEqual(result["current_min_price_kzt"], 20000)
+        self.assertEqual(result["historical_median_kzt"], 10000)
+        self.assertEqual(result["expected_price_linear_kzt"], 10000)
+        self.assertEqual(result["price_assessment"], "HIGH")
+        self.assertEqual(result["total_observations"], 2)
+
+    def test_invalid_or_later_history_cannot_influence_assessment(self):
+        old = self.now - timedelta(hours=3)
+        current = self.now - timedelta(hours=1)
+        self.add_snapshot(10000, old, old, is_fresh=True)
+        self.add_snapshot(100, old, None, is_fresh=True)
+        self.add_snapshot(200, old, old + timedelta(minutes=1), is_fresh=True)
+        self.add_snapshot(300, old, old - timedelta(hours=settings.CACHE_FRESHNESS_HOURS + 1),
+                          is_fresh=True)
+        self.add_snapshot(400, old, old, is_demo=True, is_fresh=True)
+        self.add_snapshot(20000, current, current, is_fresh=True)
+        self.add_snapshot(90000, self.now, self.now, is_fresh=False)
+        result = self.analytics()
+        self.assertEqual(result["current_min_price_kzt"], 20000)
+        self.assertEqual(result["historical_median_kzt"], 10000)
+        self.assertEqual(result["total_observations"], 2)
+        self.assertEqual(result["latest_observed_price_kzt"], 90000)
+
+    def test_constant_and_hand_calculable_prior_histories(self):
+        for prices, current_price, median, assessment in (
+            ([10000, 20000], 15000, 15000, "TYPICAL"),
+            ([20000, 30000], 15000, 25000, "LOW"),
+            ([15000, 15000], 15000, 15000, "TYPICAL"),
+            ([10000.01, 20000.01], 16200.01, 15000.01, "TYPICAL"),
+        ):
+            with self.subTest(prices=prices, current_price=current_price):
+                with SessionLocal() as db:
+                    db.query(PriceSnapshot).delete()
+                    db.commit()
+                for i, price in enumerate(prices):
+                    stamp = self.now - timedelta(hours=3-i)
+                    self.add_snapshot(price, stamp, stamp, is_fresh=True)
+                self.add_snapshot(current_price, self.now, self.now, is_fresh=True)
+                result = self.analytics()
+                self.assertEqual(result["historical_median_kzt"], median)
+                self.assertEqual(result["expected_price_linear_kzt"], median)
+                self.assertEqual(result["price_assessment"], assessment)
+                self.assertEqual(result["total_observations"], 3)
+
+    def test_expired_only_history_does_not_create_current_price(self):
+        old = self.now - timedelta(hours=settings.CACHE_FRESHNESS_HOURS + 24)
+        self.add_snapshot(10000, old, old, is_fresh=False)
+        result = self.analytics()
+        self.assertIsNone(result["current_min_price_kzt"])
+        self.assertIsNone(result["historical_median_kzt"])
+        self.assertIsNone(result["expected_price_linear_kzt"])
+        self.assertEqual(result["price_assessment"], "INSUFFICIENT_DATA")
+        self.assertEqual(result["latest_observed_price_kzt"], 10000)
+        self.assertFalse(result["latest_observed_is_fresh"])
+
+
 class ApiEndpointTests(unittest.TestCase):
     def setUp(self):
         _reset_database()
