@@ -350,7 +350,12 @@ def _compute_observation_key(route_id: int, normalized: dict) -> str:
 
 
 def _evaluate_alerts_list(alerts: list[PriceAlert], snapshot: PriceSnapshot) -> int:
-    if not snapshot.is_fresh or not alerts:
+    if (
+        not alerts
+        or snapshot.is_demo
+        or not snapshot.is_fresh
+        or not _source_time_is_fresh(snapshot.source_found_at, utcnow_naive())
+    ):
         return 0
     triggered = 0
     for alert in alerts:
