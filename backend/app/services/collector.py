@@ -1,14 +1,14 @@
 from datetime import date, datetime, timedelta, timezone
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from decimal import Decimal
 import hashlib
 import json
-import math
 from typing import Optional
 import httpx
 from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.models import CollectionRun, PriceAlert, PriceSnapshot, Route, utcnow_naive
+from app.money import validate_quote_price
 from app.services.providers.serpapi_flights import fetch_serpapi_google_flights_quotes
 from app.services.schedule_plan import (
     ANCHOR_ROUTE_PAIRS,
@@ -89,24 +89,6 @@ def _source_time_is_fresh(source_time: Optional[datetime], now: datetime) -> boo
     return timedelta(0) <= age <= timedelta(hours=settings.CACHE_FRESHNESS_HOURS)
 
 
-def _validate_price_kzt(raw_price: object) -> float:
-    if raw_price is None or isinstance(raw_price, bool):
-        raise ValueError("Invalid quote price: missing or boolean")
-    try:
-        numeric = float(raw_price)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"Invalid quote price: {raw_price}") from exc
-    if not math.isfinite(numeric) or numeric <= 0 or numeric > 10_000_000:
-        raise ValueError(f"Out-of-range or non-finite quote price: {raw_price}")
-    try:
-        quantized = Decimal(str(numeric)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-    except InvalidOperation as exc:
-        raise ValueError(f"Invalid decimal quote price: {raw_price}") from exc
-    if quantized <= 0:
-        raise ValueError("Quote price must be strictly positive")
-    return float(quantized)
-
-
 def _clean_optional_str(value: object, upper: bool = False, max_len: Optional[int] = None) -> Optional[str]:
     if value is None:
         return None
@@ -124,7 +106,7 @@ def normalize_and_validate_quote(raw_item: dict, target_date: date) -> dict:
     if raw_item.get("is_synthetic"):
         raise ValueError("Synthetic quotes are not allowed in real observation normalization")
 
-    price_kzt = _validate_price_kzt(raw_item.get("price"))
+    price_kzt = validate_quote_price(raw_item.get("price"))
     currency = str(raw_item.get("currency") or "KZT").strip().upper()
     if currency != "KZT":
         raise ValueError(f"Unsupported currency: {currency}")
@@ -217,7 +199,7 @@ def fetch_route_price_from_api(origin: str, destination: str, dep_date: date) ->
         with httpx.Client(timeout=10.0) as client:
             resp = client.get(TRAVELPAYOUTS_PRICES_URL, params=params)
             resp.raise_for_status()
-            payload = resp.json()
+            payload = resp.json(parse_float=Decimal)
     except Exception as exc:
         return {
             "status": "provider_error",
@@ -282,7 +264,7 @@ def fetch_travelpayouts_month_quotes(
             with httpx.Client(timeout=15.0) as local_client:
                 resp = local_client.get(TRAVELPAYOUTS_PRICES_URL, params=params)
         resp.raise_for_status()
-        payload = resp.json()
+        payload = resp.json(parse_float=Decimal)
     except Exception as exc:
         return {
             "status": "provider_error",
@@ -303,6 +285,7 @@ def fetch_travelpayouts_month_quotes(
 
     currency = str(payload.get("currency") or "kzt").upper()
     by_date: dict[date, dict] = {}
+    invalid_prices = 0
     for item in data:
         dep_raw = item.get("departure_at") if isinstance(item, dict) else None
         if not dep_raw:
@@ -316,16 +299,22 @@ def fetch_travelpayouts_month_quotes(
         quote = _travelpayouts_item_to_raw_quote(item, origin, destination, currency)
         if quote is None:
             continue
+        try:
+            quote["price"] = validate_quote_price(quote["price"])
+        except ValueError:
+            invalid_prices += 1
+            continue
         quote["departure_date"] = dep_date
         existing = by_date.get(dep_date)
-        if existing is None or float(quote["price"]) < float(existing["price"]):
+        if existing is None or quote["price"] < existing["price"]:
             by_date[dep_date] = quote
 
     quotes = [by_date[d] for d in sorted(by_date)]
     return {
-        "status": "ok" if quotes else "no_offer",
+        "status": "ok" if quotes else ("invalid_payload" if invalid_prices else "no_offer"),
         "provider": "travelpayouts",
         "quotes": quotes,
+        "invalid_prices": invalid_prices,
         "is_synthetic": False,
     }
 
@@ -639,6 +628,14 @@ def run_automated_collection(
                             client=client,
                         )
                         status = res.get("status")
+                        invalid_prices = res.get("invalid_prices", 0)
+                        error_count += invalid_prices
+                        tp_stats["errors"] += invalid_prices
+                        if status == "invalid_payload":
+                            if not invalid_prices:
+                                error_count += 1
+                                tp_stats["errors"] += 1
+                            continue
                         if status == "provider_error":
                             error_count += 1
                             tp_stats["errors"] += 1
@@ -723,6 +720,14 @@ def run_automated_collection(
                                 client=client,
                             )
                             status = res.get("status")
+                            invalid_prices = res.get("invalid_prices", 0)
+                            error_count += invalid_prices
+                            serp_stats["errors"] += invalid_prices
+                            if status == "invalid_payload":
+                                if not invalid_prices:
+                                    error_count += 1
+                                    serp_stats["errors"] += 1
+                                continue
                             if status == "provider_error":
                                 error_count += 1
                                 serp_stats["errors"] += 1
