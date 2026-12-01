@@ -1,5 +1,5 @@
 from contextlib import asynccontextmanager
-from datetime import date, timedelta
+from datetime import date
 import secrets
 from typing import List, Optional
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
@@ -18,8 +18,8 @@ from app.schemas import (
     RouteOut,
 )
 from app.services.analytics import evaluate_route_price
+from app.services.observations import group_observations, is_current_observation
 from app.services.collector import (
-    _source_time_is_fresh,
     collect_prices_for_active_routes,
     run_automated_collection,
     seed_initial_routes,
@@ -124,17 +124,15 @@ def get_route_price_history(
         route_id=route_id, departure_date=departure_date, is_demo=False
     )
     now = utcnow_naive()
-    if only_fresh:
-        query = query.filter(
-            PriceSnapshot.is_fresh.is_(True),
-            PriceSnapshot.source_found_at >= now - timedelta(hours=settings.CACHE_FRESHNESS_HOURS),
-            PriceSnapshot.source_found_at <= now,
-        )
+    groups = group_observations(query.order_by(PriceSnapshot.collected_at.asc(), PriceSnapshot.id.asc()).all())
     return [
-        PriceSnapshotOut.model_validate(snapshot).model_copy(update={
-            "is_fresh": snapshot.is_fresh and _source_time_is_fresh(snapshot.source_found_at, now),
+        PriceSnapshotOut.model_validate(group.snapshot).model_copy(update={
+            "is_fresh": is_current_observation(group.snapshot, now),
+            "seen_count": group.seen_count,
+            "last_seen_at": group.last_seen_at,
         })
-        for snapshot in query.order_by(PriceSnapshot.collected_at.asc(), PriceSnapshot.id.asc()).all()
+        for group in groups
+        if not only_fresh or is_current_observation(group.snapshot, now)
     ]
 
 

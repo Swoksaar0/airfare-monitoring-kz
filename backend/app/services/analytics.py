@@ -5,6 +5,7 @@ from sqlalchemy.orm import Session
 from app.models import Route, PriceSnapshot, utcnow_naive
 from app.schemas import RouteAnalyticsOut
 from app.services.collector import _source_time_is_fresh
+from app.services.observations import group_observations, is_current_observation
 
 
 def _calculate_linear_prediction(x_vals: list[float], y_vals: list[float], target_x: float) -> float:
@@ -30,6 +31,7 @@ def evaluate_route_price(db: Session, route_id: int, dep_date: date) -> RouteAna
         .all()
     )
 
+    observations = [group.snapshot for group in group_observations(observations)]
     now = utcnow_naive()
     verified = [
         s for s in observations
@@ -38,7 +40,7 @@ def evaluate_route_price(db: Session, route_id: int, dep_date: date) -> RouteAna
     ]
     current = next((
         s for s in reversed(verified)
-        if s.is_fresh and _source_time_is_fresh(s.source_found_at, now)
+        if is_current_observation(s, now)
     ), None)
     observed = {}
     if observations:
@@ -48,11 +50,7 @@ def evaluate_route_price(db: Session, route_id: int, dep_date: date) -> RouteAna
             "latest_observed_price_kzt": round(float(latest.price_kzt), 2),
             "latest_observed_at": latest.collected_at,
             "latest_observed_provider": latest.provider,
-            "latest_observed_is_fresh": (
-                latest.collected_at <= now and latest.is_fresh
-                and _source_time_is_fresh(latest.source_found_at, latest.collected_at)
-                and _source_time_is_fresh(latest.source_found_at, now)
-            ),
+            "latest_observed_is_fresh": is_current_observation(latest, now),
             "observed_historical_median_kzt": round(float(statistics.median(prior)), 2) if prior else None,
             "observed_total_observations": len(observations),
         }

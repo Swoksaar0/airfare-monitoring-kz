@@ -834,6 +834,49 @@ class AnalyticsFreshnessTests(unittest.TestCase):
                 self.assertEqual(result["price_assessment"], assessment)
                 self.assertEqual(result["total_observations"], 3)
 
+    def test_legacy_replays_do_not_weight_history_or_analytics(self):
+        old = self.now - timedelta(hours=3)
+        replay = self.now - timedelta(hours=2)
+        mid = self.now - timedelta(hours=1)
+        self.add_snapshot(10000, old, old, is_fresh=True,
+                          observation_key="legacy-a", seen_count=2, last_seen_at=old)
+        self.add_snapshot(10000, replay, old, is_fresh=True,
+                          observation_key="legacy-b", seen_count=3, last_seen_at=replay)
+        self.add_snapshot(30000, mid, mid, is_fresh=True, last_seen_at=mid)
+        self.add_snapshot(20000, self.now, self.now, is_fresh=True, last_seen_at=self.now)
+        with TestClient(app) as client:
+            history = client.get(f"/api/v1/routes/{self.rid}/history", params={
+                "departure_date": self.target.isoformat(), "only_fresh": False,
+            }).json()
+        self.assertEqual([row["price_kzt"] for row in history], [10000, 30000, 20000])
+        self.assertEqual(history[0]["seen_count"], 5)
+        self.assertEqual(datetime.fromisoformat(history[0]["last_seen_at"]), replay)
+        result = self.analytics()
+        self.assertEqual(result["historical_median_kzt"], 20000)
+        self.assertEqual(result["price_assessment"], "TYPICAL")
+        self.assertEqual(result["total_observations"], 3)
+        self.assertEqual(result["observed_total_observations"], 3)
+        with SessionLocal() as db:
+            self.assertEqual(db.query(PriceSnapshot).count(), 4)
+            self.assertEqual(db.query(PriceSnapshot).filter_by(observation_key="legacy-a").one().seen_count, 2)
+
+    def test_unknown_cache_replays_preserve_distinct_provider_and_price(self):
+        old = self.now - timedelta(days=4)
+        self.add_snapshot(10000, old, is_fresh=False, observation_key="cached-a")
+        self.add_snapshot(20000, old + timedelta(hours=1), is_fresh=False)
+        self.add_snapshot(10000, self.now, is_fresh=False, observation_key="cached-b")
+        self.add_snapshot(10000, self.now, is_fresh=False, provider="another-provider")
+        with TestClient(app) as client:
+            path = f"/api/v1/routes/{self.rid}/history"
+            params = {"departure_date": self.target.isoformat()}
+            history = client.get(path, params={**params, "only_fresh": False}).json()
+            self.assertEqual(client.get(path, params=params).json(), [])
+        self.assertEqual([row["price_kzt"] for row in history], [10000, 20000, 10000])
+        self.assertEqual(history[0]["seen_count"], 2)
+        self.assertEqual(self.analytics()["observed_total_observations"], 3)
+        with SessionLocal() as db:
+            self.assertEqual(db.query(PriceSnapshot).count(), 4)
+
     def test_expired_only_history_does_not_create_current_price(self):
         old = self.now - timedelta(hours=settings.CACHE_FRESHNESS_HOURS + 24)
         self.add_snapshot(10000, old, old, is_fresh=False)

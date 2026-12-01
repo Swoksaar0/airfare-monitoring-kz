@@ -1,0 +1,37 @@
+# Price history and observation identity (Issue #21)
+
+## API
+
+`GET /api/v1/routes/{route_id}/history?departure_date=YYYY-MM-DD&only_fresh=false`
+
+`GET /api/v1/routes/{route_id}/analytics?departure_date=YYYY-MM-DD`
+
+Both endpoints require a valid calendar date; a missing or malformed date returns 422. An unknown route returns 404. A known route/date without history returns an empty history list and analytics with `INSUFFICIENT_DATA`. Historical departure dates are allowed by these read endpoints. The history endpoint defaults to `only_fresh=true`; `false` also includes unverified and expired observations. Demo rows are excluded in both cases. Prices are JSON numbers in KZT, not decimal strings. Nullable carrier, flight and source timestamps stay nullable. Stored naive timestamps represent UTC.
+
+## Comparable offer context and identity
+
+The v2 observation key is a SHA-256 hash of a versioned JSON array containing route ID, departure date, provider, currency, carrier, flight number, departure timestamp, transfers, the exact two-decimal price, and an identity discriminator:
+
+- Known source time: normalized UTC source instant. Repeated collection of the same source observation does not create a new independent row.
+- Unknown source time, cached response: a stable unknown-cache discriminator. Matching context and price are treated as one observation even across collection windows or intervening prices.
+- Unknown source time, non-cached response: collection timestamp. These remain unverified and cannot qualify as confirmed current prices.
+
+A different price, offer context or known source instant has a distinct key. The provider's raw payload hash is provenance metadata, not an observation identity. The same context is not proof of identical fare conditions (for example, baggage and fare class may not be supplied). Cross-provider prices are kept distinct. An unchanged cached offer without a source timestamp cannot establish that a new independent source observation took place.
+
+## Legacy records and concurrency
+
+The collector matches legacy rows using their comparable context without requiring a v2 key. PostgreSQL collection runs use a transaction-scoped advisory lock; this serializes cooperating collection writers and does not protect unrelated direct SQL writers. Existing keys and rows are retained. A replay updates the first matching observation's `last_seen_at` and `seen_count`, rather than its original collection timestamp.
+
+History and analytics group rows using the same identity at read time, including legacy rows with different persisted keys. The representative is the earliest collected row, with ID as the tie-breaker. The history response sums legacy group `seen_count` values and reports the greatest last-seen timestamp; these counts are reported sightings, not independent market observations. Read-time grouping does not update or delete database records. Rows whose monetary value cannot be used to build an observation identity are excluded from these grouped reads. Physical snapshot counts in database reports can differ from grouped API counts. A replay does not refresh the original observation's freshness or move its chronological position.
+
+## Historical comparison
+
+An observation is historically verified if its source timestamp is not later than collection and is within the configured freshness window at collection. A current confirmed price additionally requires the stored freshness flag and a source timestamp within the freshness window now. The current candidate is the latest qualifying representative by collection time and ID. The window defaults to 48 hours (`CACHE_FRESHNESS_HOURS`).
+
+The historical median excludes the current candidate and any later representatives, includes earlier verified observations even after they expire, and does not weight by `seen_count`. With no verified current price, or no prior verified observation, the assessment is `INSUFFICIENT_DATA`. The verified `total_observations` counts the current candidate and its eligible priors, or zero when no current candidate exists. The linear estimate uses prior observations only; with one prior observation or a constant predictor it falls back to that price or the prior mean, respectively. Assessment thresholds are at or below 92% of the median (`LOW`) and at or above 108% (`HIGH`); other comparisons are `TYPICAL`.
+
+The separate `latest_observed_*`, `observed_historical_median_kzt` and `observed_total_observations` fields include unverified grouped observations. They describe observed offers, not verified current market prices. The latest observed price is selected by original collection order, not by replay time.
+
+## Verification
+
+Run `python -m unittest discover -s tests -v` from `backend`. The suite includes required-date, route/date isolation, replay, sparse history, constant history and hand-calculable median checks. The standalone `tests/check_issue21_postgres.py` must be run against a dedicated empty PostgreSQL database as required by that script. Before deployment, review the actual database schema and legacy records and run the mobile contract tests on the current Flutter branch. Do not apply destructive cleanup to the production database as part of read-time grouping.
