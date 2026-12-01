@@ -1,6 +1,7 @@
 import atexit
 import contextlib
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
 import io
 import json
 import os
@@ -9,6 +10,8 @@ import shutil
 import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
+
+import httpx
 
 _TEST_TMPDIR = Path(tempfile.mkdtemp(prefix="kz-airfare-tests-"))
 atexit.register(lambda: shutil.rmtree(_TEST_TMPDIR, ignore_errors=True))
@@ -28,6 +31,8 @@ from app.models import CollectionRun, PriceAlert, PriceSnapshot, Route  # noqa: 
 from app import cli  # noqa: E402
 from app.services.collector import (  # noqa: E402
     collect_prices_for_active_routes,
+    fetch_travelpayouts_month_quotes,
+    fetch_route_price_from_api,
     normalize_and_validate_quote,
     _evaluate_alerts_list,
     run_automated_collection,
@@ -115,6 +120,164 @@ class SourceTimeTests(unittest.TestCase):
                 alert = PriceAlert(threshold_kzt=25000)
                 self.assertEqual(_evaluate_alerts_list([alert], snapshot), 0)
                 self.assertIsNone(alert.last_notified_at)
+
+
+class MoneyValidationTests(unittest.TestCase):
+    def test_valid_prices_preserve_exact_minor_units(self):
+        for value, expected in ((1, "1.00"), ("0.01", "0.01"), ("24567.10", "24567.10"),
+                                (Decimal("123.4500"), "123.45"), (10000000, "10000000.00")):
+            with self.subTest(value=value):
+                quote = normalize_and_validate_quote({"price": value, "currency": "kzt"}, date.today())
+                self.assertIsInstance(quote["price_kzt"], Decimal)
+                self.assertEqual(str(quote["price_kzt"]), expected)
+
+    def test_invalid_prices_are_rejected_without_rounding(self):
+        values = (None, True, False, 0, -1, "NaN", "sNaN", "Infinity", "-Infinity",
+                  float("nan"), float("inf"), "10000000.01", "0.001", "1.005",
+                  "100.00000000000000001", "invalid", [], {})
+        for value in values:
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                normalize_and_validate_quote({"price": value}, date.today())
+
+    def test_unsupported_currency_is_rejected(self):
+        with self.assertRaises(ValueError):
+            normalize_and_validate_quote({"price": 20000, "currency": "USD"}, date.today())
+
+    def test_monthly_batch_keeps_valid_quote_and_reports_invalid_prices(self):
+        today = date(2026, 12, 1)
+        dep = "2026-12-07T08:00:00+05:00"
+        payload = {"currency": "kzt", "data": [
+            {"departure_at": dep, "price": value}
+            for value in ("broken", -10, "NaN", "20000.001", "21000.00", "20000.25")
+        ]}
+        client = MagicMock()
+        client.get.return_value = httpx.Response(200, json=payload, request=httpx.Request("GET", "https://example.invalid"))
+        with patch.object(settings, "TRAVELPAYOUTS_TOKEN", "test-token"):
+            result = fetch_travelpayouts_month_quotes("ALA", "NQZ", "2026-12", today, client)
+            self.assertEqual(result["status"], "ok")
+            self.assertEqual(result["invalid_prices"], 4)
+            self.assertEqual(len(result["quotes"]), 1)
+            self.assertEqual(result["quotes"][0]["price"], Decimal("20000.25"))
+            client.get.return_value = httpx.Response(
+                200, content=b'{"currency":"kzt","data":[{"departure_at":"2026-12-07","price":100.00000000000000001}]}',
+                request=httpx.Request("GET", "https://example.invalid"),
+            )
+            result = fetch_travelpayouts_month_quotes("ALA", "NQZ", "2026-12", today, client)
+            self.assertEqual(result["status"], "invalid_payload")
+            self.assertEqual(result["invalid_prices"], 1)
+            self.assertEqual(result["quotes"], [])
+
+    def test_serpapi_rejects_invalid_prices_before_selection(self):
+        target = date.today() + timedelta(days=7)
+        leg = {"departure_airport": {"id": "ALA"}, "arrival_airport": {"id": "NQZ"}}
+        payload = {"best_flights": [
+            {"price": value, "flights": [leg]}
+            for value in (True, "NaN", "0.005", 10000001, "21000.01", 20000)
+        ]}
+        client = MagicMock()
+        client.get.return_value.json.return_value = payload
+        result = fetch_serpapi_google_flights_quotes("ALA", "NQZ", target, "test-token", client=client)
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["invalid_prices"], 4)
+        self.assertEqual(len(result["quotes"]), 2)
+        self.assertEqual(result["cheapest"]["price"], Decimal("20000.00"))
+        payload["best_flights"] = payload["best_flights"][:4]
+        result = fetch_serpapi_google_flights_quotes("ALA", "NQZ", target, "test-token", client=client)
+        self.assertEqual(result["status"], "invalid_payload")
+        self.assertEqual(result["quotes"], [])
+
+    def test_batch_invalid_prices_do_not_abort_valid_database_writes(self):
+        _reset_database()
+        target = date.today() + timedelta(days=7)
+        with SessionLocal() as db:
+            routes = db.query(Route).order_by(Route.id).all()
+            for route in routes[1:]:
+                route.is_active = False
+            db.commit()
+            payload = {"currency": "kzt", "data": [
+                {"departure_at": target.isoformat(), "price": value}
+                for value in ("bad", "22000.25")
+            ]}
+            def response(url, params=None):
+                data = payload if params["departure_at"] == target.strftime("%Y-%m") else {"data": []}
+                return httpx.Response(200, json=data, request=httpx.Request("GET", "https://example.invalid"))
+            with patch.object(settings, "TRAVELPAYOUTS_TOKEN", "test-token"), patch("app.services.collector.httpx.Client") as client:
+                client.return_value.__enter__.return_value.get.side_effect = response
+                result = run_automated_collection(db, mode="travelpayouts", trigger_mode="test")
+            self.assertEqual(result["status"], "partial")
+            self.assertEqual(result["snapshots_saved"], 1)
+            self.assertEqual(result["error_count"], 1)
+            saved = db.query(PriceSnapshot).one()
+            self.assertEqual(Decimal(str(saved.price_kzt)), Decimal("22000.25"))
+
+
+class ProviderFailureTests(unittest.TestCase):
+    def _calls(self, client):
+        target = date.today() + timedelta(days=7)
+        with patch.object(settings, "TRAVELPAYOUTS_TOKEN", "secret-test-token"), patch(
+            "app.services.collector.httpx.Client"
+        ) as factory:
+            factory.return_value.__enter__.return_value = client
+            yield fetch_route_price_from_api("ALA", "NQZ", target)
+            yield fetch_travelpayouts_month_quotes("ALA", "NQZ", target.strftime("%Y-%m"), client=client)
+        yield fetch_serpapi_google_flights_quotes("ALA", "NQZ", target, "secret-test-token", client=client)
+
+    def test_http_and_timeout_errors_do_not_expose_credentials(self):
+        request = httpx.Request("GET", "https://example.invalid/?token=secret-test-token")
+        for error in (
+            httpx.HTTPStatusError("secret-test-token", request=request, response=httpx.Response(429, request=request)),
+            httpx.ReadTimeout("secret-test-token", request=request),
+        ):
+            client = MagicMock()
+            client.get.side_effect = error
+            for result in self._calls(client):
+                self.assertEqual(result["status"], "provider_error")
+                self.assertNotIn("price", result)
+                self.assertEqual(result["quotes"], [])
+                self.assertNotIn("secret-test-token", str(result))
+
+    def test_invalid_json_and_non_object_payloads_are_not_empty_searches(self):
+        request = httpx.Request("GET", "https://example.invalid")
+        for body in (b"not json", b"null", b"[]", b'"error"', b"{}"):
+            client = MagicMock()
+            client.get.return_value = httpx.Response(200, content=body, request=request)
+            for result in self._calls(client):
+                self.assertEqual(result["status"], "invalid_payload")
+                self.assertNotIn("price", result)
+                self.assertEqual(result["quotes"], [])
+
+    def test_provider_declared_failure_overrides_fare_data(self):
+        client = MagicMock()
+        client.get.return_value.json.return_value = {
+            "success": False, "error": "secret-test-token",
+            "data": [{"price": 10000}], "best_flights": [{"price": 10000}],
+        }
+        for result in self._calls(client):
+            self.assertEqual(result["status"], "provider_error")
+            self.assertNotIn("price", result)
+            self.assertEqual(result["quotes"], [])
+            self.assertNotIn("secret-test-token", str(result))
+
+    def test_explicit_empty_searches_remain_no_offer(self):
+        client = MagicMock()
+        client.get.return_value.json.return_value = {"success": True, "data": [], "best_flights": []}
+        for result in self._calls(client):
+            self.assertEqual(result["status"], "no_offer")
+            self.assertNotIn("price", result)
+
+    def test_failed_provider_runs_do_not_write_snapshots(self):
+        _reset_database()
+        with SessionLocal() as db, patch.object(settings, "TRAVELPAYOUTS_TOKEN", "test-token"), patch.object(
+            settings, "SERPAPI_KEY", "test-token"
+        ), patch("app.services.collector.httpx.Client") as factory:
+            factory.return_value.__enter__.return_value.get.return_value.json.return_value = {"error": "quota exceeded"}
+            for mode in ("travelpayouts", "serpapi"):
+                result = run_automated_collection(db, mode=mode, trigger_mode="test")
+                self.assertEqual(result["status"], "failed")
+                self.assertGreater(result["error_count"], 0)
+                self.assertEqual(result["snapshots_saved"], 0)
+                self.assertEqual(result["empty_responses"], 0)
+                self.assertEqual(db.query(PriceSnapshot).count(), 0)
 
 
 class CollectorAndDeduplicationTests(unittest.TestCase):
