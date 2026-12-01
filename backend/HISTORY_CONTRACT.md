@@ -35,3 +35,7 @@ The separate `latest_observed_*`, `observed_historical_median_kzt` and `observed
 ## Verification
 
 Run `python -m unittest discover -s tests -v` from `backend`. The suite includes required-date, route/date isolation, replay, sparse history, constant history and hand-calculable median checks. The standalone `tests/check_issue21_postgres.py` must be run against a dedicated empty PostgreSQL database as required by that script. Before deployment, review the actual database schema and legacy records and run the mobile contract tests on the current Flutter branch. Do not apply destructive cleanup to the production database as part of read-time grouping.
+
+## Mobile integration fixture
+
+`tests/fixtures/issue21_mobile_contract.json` contains deterministic JSON responses from the backend with a fixed test clock and fictional prices in an isolated test database. It covers mixed verified/cached history, a repeated source observation, cached-only history and an empty date. The regression test compares the fixture to the actual HTTP responses. For mobile tests, use the fixture clock as the injected `now` value and the selected case's departure date. `history_all` contains observed offers; only `analytics.current_min_price_kzt` represents the confirmed current price. A client-side median over `history_all` is an observed median, not the verified historical median. The Flutter consumer tests must still be run on the mobile branch.

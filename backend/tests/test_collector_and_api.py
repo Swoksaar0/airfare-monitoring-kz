@@ -877,6 +877,64 @@ class AnalyticsFreshnessTests(unittest.TestCase):
         with SessionLocal() as db:
             self.assertEqual(db.query(PriceSnapshot).count(), 4)
 
+    def mobile_contract_payloads(self):
+        clock = datetime(2026, 12, 1, 12)
+        self.target = date(2026, 12, 8)
+        old = clock - timedelta(hours=72)
+        current = clock - timedelta(hours=1)
+        replay = clock - timedelta(minutes=30)
+        self.add_snapshot(25000.50, old, old, is_fresh=False,
+                          last_seen_at=old, provider="serpapi_google_flights")
+        self.add_snapshot(22000.25, current, current, is_fresh=True,
+                          last_seen_at=current, provider="serpapi_google_flights")
+        self.add_snapshot(22000.25, replay, current, is_fresh=True,
+                          last_seen_at=replay, provider="serpapi_google_flights")
+        self.add_snapshot(19000.99, clock, is_fresh=False, last_seen_at=clock)
+        self.add_snapshot(1, clock, clock, is_demo=True, last_seen_at=clock)
+        mixed_date = self.target
+        self.target += timedelta(days=1)
+        self.add_snapshot(24000.50, current, is_fresh=False, last_seen_at=current)
+        self.add_snapshot(20000.25, clock, is_fresh=False, last_seen_at=clock)
+        cached_date = self.target
+        empty_date = self.target + timedelta(days=1)
+        cases = {}
+        with patch.object(settings, "CACHE_FRESHNESS_HOURS", 48), \
+                patch("app.main.utcnow_naive", return_value=clock), \
+                patch("app.services.analytics.utcnow_naive", return_value=clock), \
+                TestClient(app) as client:
+            for name, target in (("mixed", mixed_date), ("cached_only", cached_date),
+                                 ("empty", empty_date)):
+                params = {"departure_date": target.isoformat()}
+                prefix = f"/api/v1/routes/{self.rid}"
+                responses = {
+                    "history_all": client.get(prefix + "/history", params={**params, "only_fresh": False}),
+                    "history_fresh": client.get(prefix + "/history", params=params),
+                    "analytics": client.get(prefix + "/analytics", params=params),
+                }
+                for response in responses.values():
+                    self.assertEqual(response.status_code, 200)
+                cases[name] = {"departure_date": target.isoformat(),
+                               **{key: response.json() for key, response in responses.items()}}
+        return {"fixture_clock_utc": clock.isoformat() + "Z", "route_id": self.rid,
+                "cases": cases}
+
+    def test_mobile_contract_fixture_matches_backend_responses(self):
+        actual = self.mobile_contract_payloads()
+        mixed = actual["cases"]["mixed"]
+        self.assertEqual([row["price_kzt"] for row in mixed["history_all"]],
+                         [25000.50, 22000.25, 19000.99])
+        self.assertEqual(mixed["history_all"][1]["seen_count"], 2)
+        self.assertEqual(mixed["analytics"]["current_min_price_kzt"], 22000.25)
+        self.assertEqual(mixed["analytics"]["historical_median_kzt"], 25000.50)
+        self.assertEqual(mixed["analytics"]["latest_observed_price_kzt"], 19000.99)
+        cached = actual["cases"]["cached_only"]
+        self.assertEqual(cached["history_fresh"], [])
+        self.assertIsNone(cached["analytics"]["current_min_price_kzt"])
+        self.assertEqual(cached["analytics"]["price_assessment"], "INSUFFICIENT_DATA")
+        self.assertEqual(actual["cases"]["empty"]["history_all"], [])
+        path = Path(__file__).parent / "fixtures" / "issue21_mobile_contract.json"
+        self.assertEqual(actual, json.loads(path.read_text(encoding="utf-8")))
+
     def test_expired_only_history_does_not_create_current_price(self):
         old = self.now - timedelta(hours=settings.CACHE_FRESHNESS_HOURS + 24)
         self.add_snapshot(10000, old, old, is_fresh=False)
