@@ -1036,6 +1036,52 @@ class ApiEndpointTests(unittest.TestCase):
     def setUp(self):
         _reset_database()
 
+    def test_collection_rejects_unauthorized_requests_before_dispatch(self):
+        cases = (
+            ("test-operator-secret", {}),
+            ("test-operator-secret", {"X-Collect-Token": "wrong-token"}),
+            ("test-operator-secret", {"Authorization": "Basic wrong-token"}),
+            ("test-operator-secret", {"Authorization": "Bearer "}),
+            ("test-operator-secret", [(b"x-collect-token", b"\xe9")]),
+            ("test-operator-secret", [(b"authorization", b"Bearer \xe9")]),
+            ("", {"X-Collect-Token": "test-operator-secret"}),
+        )
+        with TestClient(app) as client, patch(
+            "app.main.collect_prices_for_active_routes"
+        ) as single, patch("app.main.run_automated_collection") as automated:
+            for mode in ("single", "hybrid", "travelpayouts", "serpapi"):
+                for key, headers in cases:
+                    with self.subTest(mode=mode, headers=headers), patch.object(
+                        settings, "COLLECT_API_KEY", key
+                    ):
+                        response = client.post(
+                            "/api/v1/collect", params={"mode": mode}, headers=headers
+                        )
+                        self.assertEqual(response.status_code, 401)
+                        self.assertEqual(response.json(), {"detail": "Operator authorization required"})
+            single.assert_not_called()
+            automated.assert_not_called()
+        with SessionLocal() as db:
+            self.assertEqual(db.query(PriceSnapshot).count(), 0)
+            self.assertEqual(db.query(CollectionRun).count(), 0)
+
+    def test_collection_accepts_both_operator_header_formats(self):
+        with TestClient(app) as client, patch.object(
+            settings, "COLLECT_API_KEY", "test-operator-secret"
+        ), patch("app.main.collect_prices_for_active_routes", return_value={"status": "completed"}) as single, patch(
+            "app.main.run_automated_collection", return_value={"status": "completed"}
+        ) as automated:
+            for headers in (
+                {"X-Collect-Token": "test-operator-secret"},
+                {"Authorization": "bEaReR test-operator-secret"},
+            ):
+                for mode in ("single", "hybrid", "travelpayouts", "serpapi"):
+                    with self.subTest(mode=mode, headers=headers):
+                        response = client.post("/api/v1/collect", params={"mode": mode}, headers=headers)
+                        self.assertEqual(response.status_code, 200)
+            self.assertEqual(single.call_count, 2)
+            self.assertEqual(automated.call_count, 6)
+
     def test_history_and_analytics_require_departure_date(self):
         target = date.today() + timedelta(days=7)
         other_date = target + timedelta(days=1)

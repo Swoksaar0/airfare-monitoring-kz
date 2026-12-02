@@ -81,7 +81,7 @@ def trigger_price_collection(
 ):
     provided = _extract_operator_token(x_collect_token, authorization)
     if not settings.COLLECT_API_KEY or not provided or not secrets.compare_digest(
-        provided, settings.COLLECT_API_KEY
+        provided.encode("utf-8"), settings.COLLECT_API_KEY.encode("utf-8")
     ):
         raise HTTPException(status_code=401, detail="Operator authorization required")
 
