@@ -616,6 +616,38 @@ def collect_prices_for_active_routes(db: Session, days_ahead: int = 7) -> dict:
     }
 
 
+def _serpapi_attempted_today(db: Session, day: date) -> bool:
+    day_start = datetime.combine(day, datetime.min.time())
+    day_end = day_start + timedelta(days=1)
+    runs = db.query(CollectionRun).filter(
+        CollectionRun.provider.in_(("hybrid", "serpapi")),
+        CollectionRun.requests_made > 0,
+        CollectionRun.started_at < day_end,
+        (CollectionRun.started_at >= day_start) | (CollectionRun.finished_at >= day_start),
+    ).all()
+    for run in runs:
+        if run.provider == "serpapi":
+            return True
+        try:
+            tiers = json.loads(run.details_json or "null")["tiers"]
+            if not isinstance(tiers, dict):
+                return True
+            stats = tiers.get("serpapi_google_flights")
+            if stats is None:
+                continue
+            count = stats["requests"]
+            if type(count) is not int or count != 0:
+                return True
+        except (ValueError, TypeError, KeyError):
+            return True
+    return db.query(PriceSnapshot.id).filter(
+        PriceSnapshot.provider == "serpapi_google_flights",
+        PriceSnapshot.is_demo.is_(False),
+        PriceSnapshot.collected_at >= day_start,
+        PriceSnapshot.collected_at < day_end,
+    ).first() is not None
+
+
 def run_automated_collection(
     db: Session,
     mode: str = "hybrid",
@@ -737,21 +769,9 @@ def run_automated_collection(
             tier_details["travelpayouts"] = tp_stats
 
         # Tier 2: SerpApi Google Flights live non-cached benchmark on anchor routes & nearest cohorts.
-        # Guarded to run at most once per UTC day unless `force_serpapi=True` so backup cron slots
-        # never exhaust the 250/month free quota.
+        # Skip repeat attempts after a recorded SerpApi run on the same UTC day.
         if mode in ("hybrid", "serpapi") and settings.SERPAPI_KEY:
-            day_start_utc = datetime(today.year, today.month, today.day)
-            has_serpapi_today = (
-                db.query(PriceSnapshot.id)
-                .filter(
-                    PriceSnapshot.provider == "serpapi_google_flights",
-                    PriceSnapshot.is_demo.is_(False),
-                    PriceSnapshot.collected_at >= day_start_utc,
-                )
-                .first()
-                is not None
-            )
-            if has_serpapi_today and not force_serpapi:
+            if not force_serpapi and _serpapi_attempted_today(db, utcnow_naive().date()):
                 tier_details["serpapi_google_flights"] = {
                     "requests": 0,
                     "saved": 0,

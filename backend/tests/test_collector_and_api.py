@@ -726,6 +726,65 @@ class SerpApiAdapterTests(unittest.TestCase):
             self.assertFalse(live_rows[0].is_cached)
             self.assertIsNotNone(live_rows[0].source_found_at)
 
+    def test_serpapi_daily_guard_counts_empty_and_failed_attempts(self):
+        for status_code, expected in ((200, "completed"), (503, "failed")):
+            with self.subTest(status_code=status_code):
+                _reset_database()
+                with patch.object(settings, "SERPAPI_KEY", "offline-serp"), patch.object(
+                    settings, "SERPAPI_MAX_REQUESTS_PER_RUN", 2
+                ), patch.object(settings, "TRAVELPAYOUTS_TOKEN", ""), patch.object(
+                    settings, "MAX_REQUESTS_PER_RUN", 80
+                ), patch("app.services.collector.httpx.Client") as factory:
+                    get = factory.return_value.__enter__.return_value.get
+                    get.side_effect = lambda url, params=None: httpx.Response(
+                        status_code, json={"search_metadata": {"status": "Success"}},
+                        request=httpx.Request("GET", url),
+                    )
+                    with SessionLocal() as db:
+                        first = run_automated_collection(db, mode="hybrid", trigger_mode="test")
+                        self.assertEqual(first["status"], expected)
+                        self.assertEqual(first["requests_made"], 2)
+                        self.assertEqual(db.query(PriceSnapshot).count(), 0)
+                    with SessionLocal() as db:
+                        second = run_automated_collection(db, mode="serpapi", trigger_mode="test")
+                        self.assertEqual(second["requests_made"], 0)
+                        self.assertEqual(second["tiers"]["serpapi_google_flights"]["skipped_reason"],
+                                         "already_collected_today")
+                        self.assertEqual(get.call_count, 2)
+                        prior_day = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=1)
+                        db.query(CollectionRun).update({CollectionRun.started_at: prior_day,
+                                                       CollectionRun.finished_at: prior_day})
+                        db.commit()
+                    with SessionLocal() as db:
+                        third = run_automated_collection(db, mode="serpapi", trigger_mode="test")
+                        self.assertEqual(third["requests_made"], 2)
+                        fourth = run_automated_collection(db, mode="hybrid", trigger_mode="test")
+                        self.assertEqual(fourth["requests_made"], 0)
+                        self.assertEqual(get.call_count, 4)
+
+    def test_serpapi_guard_does_not_count_travelpayouts_or_zero_request_runs(self):
+        with SessionLocal() as db, patch.object(settings, "SERPAPI_KEY", "offline-serp"), patch.object(
+            settings, "TRAVELPAYOUTS_TOKEN", "offline-tp"
+        ), patch.object(settings, "SERPAPI_MAX_REQUESTS_PER_RUN", 2), patch.object(
+            settings, "MAX_REQUESTS_PER_RUN", 1
+        ), patch("app.services.collector.httpx.Client") as factory:
+            get = factory.return_value.__enter__.return_value.get
+            get.side_effect = lambda url, params=None: httpx.Response(
+                200, json=({"search_metadata": {"status": "Success"}} if "serpapi.com" in url
+                           else {"success": True, "data": []}), request=httpx.Request("GET", url),
+            )
+            first = run_automated_collection(db, mode="hybrid", trigger_mode="test")
+            self.assertEqual(first["tiers"]["serpapi_google_flights"]["requests"], 0)
+            with patch.object(settings, "MAX_REQUESTS_PER_RUN", 0):
+                zero = run_automated_collection(db, mode="serpapi", trigger_mode="test")
+                self.assertEqual(zero["requests_made"], 0)
+            second = run_automated_collection(db, mode="serpapi", trigger_mode="test")
+            self.assertEqual(second["requests_made"], 1)
+            third = run_automated_collection(db, mode="hybrid", trigger_mode="test")
+            self.assertEqual(third["tiers"]["travelpayouts"]["requests"], 1)
+            self.assertEqual(third["tiers"]["serpapi_google_flights"]["requests"], 0)
+            self.assertEqual(get.call_count, 3)
+
     def test_serpapi_daily_guard_skips_second_same_day_run_unless_forced(self):
         target = datetime.now(timezone.utc).date() + timedelta(days=7)
         mock_payload = {
