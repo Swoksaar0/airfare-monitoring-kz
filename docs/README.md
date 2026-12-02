@@ -7,6 +7,7 @@ Prepared on 23 October 2026 for the 24 October checkpoint. All documents are dra
 | Material | File | Related issue |
 | --- | --- | --- |
 | Critical literature review: 14 sources, 10 scholarly publications | [LITERATURE_REVIEW.md](LITERATURE_REVIEW.md) | [#7](https://github.com/Swoksaar0/airfare-monitoring-kz/issues/7), [#13](https://github.com/Swoksaar0/airfare-monitoring-kz/issues/13) |
+| December backend/data literature addendum | [LITERATURE_BACKEND_REVIEW.md](LITERATURE_BACKEND_REVIEW.md) | [#13](https://github.com/Swoksaar0/airfare-monitoring-kz/issues/13) |
 | Existing services: 3 systems × 8 criteria | [EXISTING_SYSTEMS.md](EXISTING_SYSTEMS.md) | [#3](https://github.com/Swoksaar0/airfare-monitoring-kz/issues/3) |
 | Technology choices: 3 decisions × 3 candidates | [TECHNOLOGY_COMPARISON.md](TECHNOLOGY_COMPARISON.md) | [#11](https://github.com/Swoksaar0/airfare-monitoring-kz/issues/11) |
 | Proposal and scope | [PROJECT_PROPOSAL.md](PROJECT_PROPOSAL.md) | [#1](https://github.com/Swoksaar0/airfare-monitoring-kz/issues/1) |
