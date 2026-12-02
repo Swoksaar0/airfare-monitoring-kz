@@ -58,7 +58,7 @@ class RouteAnalyticsOut(BaseModel):
 
 class AlertCreate(BaseModel):
     device_token: str = Field(..., min_length=1, max_length=255, description="FCM-токен мобильного устройства")
-    route_id: int = Field(..., ge=1)
+    route_id: int = Field(..., strict=True, ge=1, le=2147483647)
     departure_date: date
     threshold_kzt: Decimal = Field(..., gt=0, description="Порог цены в тенге")
 
@@ -66,8 +66,8 @@ class AlertCreate(BaseModel):
     @classmethod
     def validate_device_token(cls, value: str) -> str:
         cleaned = value.strip()
-        if not cleaned:
-            raise ValueError("device_token must not be blank")
+        if not cleaned or not cleaned.isprintable() or any(ch.isspace() for ch in cleaned):
+            raise ValueError("Invalid device token")
         return cleaned
 
     @field_validator("threshold_kzt", mode="before")
@@ -86,6 +86,20 @@ class AlertCreate(BaseModel):
             return amount
         except (InvalidOperation, TypeError) as exc:
             raise ValueError("Invalid threshold") from exc
+
+    @field_validator("departure_date", mode="before")
+    @classmethod
+    def validate_departure_date_format(cls, value: object) -> date:
+        if type(value) is date:
+            return value
+        if isinstance(value, str):
+            try:
+                parsed = date.fromisoformat(value)
+                if parsed.isoformat() == value:
+                    return parsed
+            except ValueError:
+                pass
+        raise ValueError("departure_date must use YYYY-MM-DD")
 
     @field_validator("departure_date")
     @classmethod

@@ -4,6 +4,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import io
 import json
+import logging
 import os
 from pathlib import Path
 import shutil
@@ -22,7 +23,8 @@ os.environ["TRAVELPAYOUTS_TOKEN"] = ""
 os.environ["SERPAPI_KEY"] = ""
 
 from fastapi.testclient import TestClient  # noqa: E402
-from sqlalchemy import event  # noqa: E402
+from sqlalchemy import event, update  # noqa: E402
+from sqlalchemy.orm import Session  # noqa: E402
 
 from app.config import settings  # noqa: E402
 from app.database import Base, SessionLocal, engine  # noqa: E402
@@ -1217,6 +1219,105 @@ class ApiEndpointTests(unittest.TestCase):
                 self.assertEqual(summary["empty_responses"], 0)
                 self.assertEqual(summary["snapshots_saved"], 0)
 
+    def test_alert_validation_and_response_never_echo_credentials(self):
+        marker = "offline-device-secret"
+        with SessionLocal() as db:
+            active, inactive = db.query(Route).order_by(Route.id).limit(2).all()
+            active_id, inactive_id = active.id, inactive.id
+            inactive.is_active = False
+            db.commit()
+        today = date.today()
+        valid = {"device_token": marker, "route_id": active_id,
+                 "departure_date": (today + timedelta(days=7)).isoformat(), "threshold_kzt": "25000.01"}
+        cases = [
+            (404, {"route_id": inactive_id}), (404, {"route_id": 999999}),
+            (422, {"route_id": 0}), (422, {"route_id": True}),
+            (422, {"route_id": 2147483648}), (422, {"route_id": "1"}),
+            (422, {"departure_date": (today - timedelta(days=1)).isoformat()}),
+            (422, {"departure_date": "2026-02-30"}), (422, {"departure_date": None}),
+            (422, {"departure_date": 1893456000}),
+            (422, {"departure_date": "2030-01-01T00:00:00"}),
+            (422, {"device_token": " "}), (422, {"device_token": marker + " x"}),
+            (422, {"device_token": marker + "\x00"}), (422, {"device_token": marker * 20}),
+            (422, {"threshold_kzt": 0}), (422, {"threshold_kzt": True}),
+            (422, {"threshold_kzt": "NaN"}), (422, {"threshold_kzt": "Infinity"}),
+            (422, {"threshold_kzt": "1.001"}), (422, {"threshold_kzt": "10000000000"}),
+        ]
+        with TestClient(app) as client:
+            for expected, changes in cases:
+                with self.subTest(changes=changes):
+                    response = client.post("/api/v1/alerts", json={**valid, **changes})
+                    self.assertEqual(response.status_code, expected)
+                    self.assertNotIn(marker, response.text)
+                    if expected == 422:
+                        self.assertTrue(all("input" not in e and "ctx" not in e for e in response.json()["detail"]))
+            for body in (json.dumps([valid]), '{"device_token":"' + marker + '"'):
+                response = client.post("/api/v1/alerts", content=body, headers={"Content-Type": "application/json"})
+                self.assertEqual(response.status_code, 422)
+                self.assertNotIn(marker, response.text)
+            with SessionLocal() as db:
+                self.assertEqual(db.query(PriceAlert).count(), 0)
+            response = client.post("/api/v1/alerts", json=valid)
+            self.assertEqual(response.status_code, 200)
+            self.assertNotIn(marker, response.text)
+            self.assertEqual(response.json()["threshold_kzt"], 25000.01)
+            self.assertIsNone(response.json()["last_notified_at"])
+        with SessionLocal() as db:
+            self.assertEqual(db.query(PriceAlert).one().threshold_kzt, Decimal("25000.01"))
+
+    def test_failed_alert_and_collection_transactions_preserve_history(self):
+        target = date.today() + timedelta(days=7)
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        with SessionLocal() as db:
+            rid = db.query(Route).order_by(Route.id).first().id
+            db.query(Route).filter(Route.id != rid).update({Route.is_active: False})
+            db.add(PriceSnapshot(route_id=rid, departure_date=target, price_kzt=25000,
+                                 source_found_at=now, collected_at=now, is_fresh=True, days_before_departure=7))
+            db.add(PriceAlert(route_id=rid, departure_date=target, device_token="offline-old-token", threshold_kzt=30000))
+            db.commit()
+        quote = {"price": "10000.25", "provider": "travelpayouts", "found_at": now.isoformat() + "Z"}
+        injected = []
+
+        def fail_commit(session):
+            session.flush()
+            injected.append((session.query(PriceSnapshot).count(), session.query(PriceAlert).count()))
+            session.execute(update(PriceAlert).values(threshold_kzt=0))
+
+        with TestClient(app) as client:
+            event.listen(Session, "before_commit", fail_commit)
+            try:
+                response = client.post("/api/v1/alerts", json={"device_token": "offline-new-token",
+                    "route_id": rid, "departure_date": target.isoformat(), "threshold_kzt": 35000})
+                self.assertEqual(response.status_code, 500)
+                self.assertEqual(response.json(), {"detail": "Failed to persist price alert"})
+                self.assertEqual(injected[-1], (1, 2))
+                with patch.object(settings, "TRAVELPAYOUTS_TOKEN", "offline-tp"), patch.object(
+                    settings, "MAX_REQUESTS_PER_RUN", 1
+                ), patch("app.services.collector.fetch_route_price_from_api", return_value=quote), patch(
+                    "app.services.collector.fetch_travelpayouts_month_quotes",
+                    return_value={"status": "ok", "quotes": [dict(quote, departure_date=target)]}
+                ):
+                    for mode in ("single", "travelpayouts"):
+                        response = client.post("/api/v1/collect", params={"mode": mode},
+                                               headers={"X-Collect-Token": "test-operator-secret"})
+                        self.assertEqual(response.status_code, 500)
+                        self.assertEqual(response.json(), {"detail": "Collection failed"})
+                        self.assertEqual(injected[-1], (2, 1))
+                        history = client.get(f"/api/v1/routes/{rid}/history", params={
+                            "departure_date": target.isoformat(), "only_fresh": False})
+                        self.assertEqual(history.status_code, 200)
+                        self.assertEqual([r["price_kzt"] for r in history.json()], [25000])
+            finally:
+                event.remove(Session, "before_commit", fail_commit)
+            self.assertEqual(len(injected), 3)
+        with SessionLocal() as db:
+            self.assertEqual(db.query(CollectionRun).count(), 0)
+            self.assertEqual(db.query(PriceSnapshot).count(), 1)
+            alert = db.query(PriceAlert).one()
+            self.assertEqual(alert.threshold_kzt, Decimal("30000"))
+            self.assertIsNone(alert.last_notified_at)
+            self.assertIsNone(alert.last_notified_price_kzt)
+
     def test_history_and_analytics_require_departure_date(self):
         target = date.today() + timedelta(days=7)
         other_date = target + timedelta(days=1)
@@ -1363,6 +1464,20 @@ class ApiEndpointTests(unittest.TestCase):
 class CliTests(unittest.TestCase):
     def setUp(self):
         _reset_database()
+
+    def test_cli_failures_and_http_logging_do_not_expose_secrets(self):
+        marker = "offline-secret-in-exception"
+        with patch("app.cli.cmd_collect", side_effect=RuntimeError(marker)), patch(
+            "app.cli.cmd_status", side_effect=RuntimeError(marker)
+        ), contextlib.redirect_stderr(io.StringIO()) as error:
+            self.assertEqual(cli.main(["collect"]), 1)
+            self.assertEqual(cli.main(["status"]), 1)
+            cli.cmd_daemon(max_runs=1)
+        self.assertNotIn(marker, error.getvalue())
+        self.assertEqual(len(error.getvalue().splitlines()), 3)
+        self.assertTrue(engine.hide_parameters)
+        self.assertGreaterEqual(logging.getLogger("httpx").getEffectiveLevel(), logging.WARNING)
+        self.assertGreaterEqual(logging.getLogger("httpcore").getEffectiveLevel(), logging.WARNING)
 
     def test_cli_plan_collect_and_status(self):
         summary_file = _TEST_TMPDIR / "cli_summary.md"
