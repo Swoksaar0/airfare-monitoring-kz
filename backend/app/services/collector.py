@@ -332,7 +332,7 @@ def _compute_observation_key(route_id: int, normalized: dict) -> str:
     if source is not None:
         identity = ["source", source.isoformat()]
     elif normalized["is_cached"]:
-        identity = ["unknown_cache"]
+        identity = ["unknown_cache", normalized["collected_at"].isoformat()]
     else:
         identity = ["collection", normalized["collected_at"].isoformat()]
     departure = normalized["flight_departure_at"]
@@ -352,16 +352,49 @@ def _compute_observation_key(route_id: int, normalized: dict) -> str:
     return hashlib.sha256(json.dumps(parts, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
-def _snapshot_observation_key(snapshot: PriceSnapshot) -> str:
+def _snapshot_fields(snapshot: PriceSnapshot) -> dict:
     fields = (
         "departure_date", "provider", "currency", "airline_code", "flight_number",
         "flight_departure_at", "transfers", "price_kzt", "source_found_at",
         "is_cached", "collected_at",
     )
-    return _compute_observation_key(snapshot.route_id, {field: getattr(snapshot, field) for field in fields})
+    return {field: getattr(snapshot, field) for field in fields}
+
+
+def _snapshot_observation_key(snapshot: PriceSnapshot) -> str:
+    return _compute_observation_key(snapshot.route_id, _snapshot_fields(snapshot))
+
+
+def _unknown_cache(fields: dict) -> bool:
+    return fields["source_found_at"] is None and fields["is_cached"]
+
+
+def _cache_slot(route_id: int, fields: dict) -> tuple:
+    return route_id, fields["departure_date"], fields["provider"], fields["currency"]
+
+
+def _same_cache_episode(snapshot: PriceSnapshot, normalized: dict) -> bool:
+    previous = _snapshot_fields(snapshot)
+    if not _unknown_cache(previous) or not _unknown_cache(normalized):
+        return False
+    age = normalized["collected_at"] - snapshot.collected_at
+    if not timedelta(0) <= age <= timedelta(hours=settings.CACHE_FRESHNESS_HOURS):
+        return False
+    try:
+        return _snapshot_observation_key(snapshot) == _compute_observation_key(
+            snapshot.route_id, {**normalized, "collected_at": snapshot.collected_at}
+        )
+    except ValueError:
+        return False
 
 
 def _find_legacy_observation(db: Session, route_id: int, normalized: dict) -> Optional[PriceSnapshot]:
+    if _unknown_cache(normalized):
+        latest = db.query(PriceSnapshot).filter_by(
+            route_id=route_id, departure_date=normalized["departure_date"],
+            provider=normalized["provider"], currency=normalized["currency"], is_demo=False,
+        ).order_by(PriceSnapshot.collected_at.desc(), PriceSnapshot.id.desc()).first()
+        return latest if latest is not None and _same_cache_episode(latest, normalized) else None
     query = db.query(PriceSnapshot).filter_by(
         route_id=route_id,
         departure_date=normalized["departure_date"],
@@ -459,6 +492,7 @@ def _persist_quote_batched(
     run_id: Optional[int],
     by_obs_key: dict[str, PriceSnapshot],
     alerts_by_slot: dict[tuple[int, date], list[PriceAlert]],
+    latest_by_slot: Optional[dict[tuple, PriceSnapshot]] = None,
 ) -> tuple[bool, bool, int]:
     """Validate, deduplicate against preloaded caches, and queue insert/update without per-row flush."""
     normalized = normalize_and_validate_quote(raw_quote, target_date)
@@ -467,6 +501,12 @@ def _persist_quote_batched(
     existing = by_obs_key.get(obs_key)
     if existing is not None and existing.is_demo:
         raise ValueError("Observation key conflicts with a demo snapshot")
+
+    slot = _cache_slot(route_id, normalized)
+    if existing is None and _unknown_cache(normalized) and latest_by_slot is not None:
+        latest = latest_by_slot.get(slot)
+        if latest is not None and _same_cache_episode(latest, normalized):
+            existing = latest
 
     slot_alerts = alerts_by_slot.get((route_id, target_date), [])
 
@@ -484,6 +524,8 @@ def _persist_quote_batched(
     )
     db.add(snapshot)
     by_obs_key[obs_key] = snapshot
+    if latest_by_slot is not None:
+        latest_by_slot[slot] = snapshot
     triggered = _evaluate_alerts_list(slot_alerts, snapshot)
     return True, False, triggered
 
@@ -589,10 +631,12 @@ def run_automated_collection(
         .all()
     )
     by_obs_key: dict[str, PriceSnapshot] = {}
+    latest_by_slot: dict[tuple, PriceSnapshot] = {}
     for snap in existing_snapshots:
         if snap.observation_key:
             by_obs_key[snap.observation_key] = snap
         if not snap.is_demo:
+            latest_by_slot[_cache_slot(snap.route_id, _snapshot_fields(snap))] = snap
             try:
                 by_obs_key.setdefault(_snapshot_observation_key(snap), snap)
             except ValueError:
@@ -669,6 +713,7 @@ def run_automated_collection(
                                     run.id,
                                     by_obs_key,
                                     alerts_by_slot,
+                                    latest_by_slot,
                                 )
                                 if saved:
                                     saved_count += 1
@@ -759,6 +804,7 @@ def run_automated_collection(
                                     run.id,
                                     by_obs_key,
                                     alerts_by_slot,
+                                    latest_by_slot,
                                 )
                                 if saved:
                                     saved_count += 1

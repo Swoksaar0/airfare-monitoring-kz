@@ -518,18 +518,18 @@ class CollectorAndDeduplicationTests(unittest.TestCase):
                 db.commit()
                 price_for_dep1 = 22500
                 fourth = run_automated_collection(db, mode="travelpayouts", trigger_mode="test")
-                self.assertEqual(fourth["snapshots_saved"], 0)
-                self.assertEqual(fourth["duplicates_skipped"], 2)
-                self.assertEqual(db.query(PriceSnapshot).count(), 3)
-                self.assertEqual(refreshed.seen_count, 3)
+                self.assertEqual(fourth["snapshots_saved"], 1)
+                self.assertEqual(fourth["duplicates_skipped"], 1)
+                self.assertEqual(db.query(PriceSnapshot).count(), 4)
+                self.assertEqual(refreshed.seen_count, 2)
 
-    def test_single_collection_reuses_legacy_cached_identity_across_time(self):
+    def test_single_collection_reuses_recent_legacy_cached_identity(self):
         now = datetime.now(timezone.utc).replace(tzinfo=None)
         target = now.date() + timedelta(days=7)
         raw = {"price": "25000.01", "provider": "travelpayouts", "is_cached": True}
         with SessionLocal() as db:
             rid = db.query(Route).first().id
-            with patch("app.services.collector.utcnow_naive", return_value=now - timedelta(days=70)):
+            with patch("app.services.collector.utcnow_naive", return_value=now - timedelta(days=1)):
                 normalized = normalize_and_validate_quote(raw, target)
             db.add(PriceSnapshot(route_id=rid, observation_key="legacy-key", **normalized))
             db.commit()
@@ -539,8 +539,25 @@ class CollectorAndDeduplicationTests(unittest.TestCase):
             row = db.query(PriceSnapshot).one()
             self.assertEqual(row.observation_key, "legacy-key")
             self.assertEqual(row.seen_count, 2)
-            self.assertEqual(row.collected_at, now - timedelta(days=70))
+            self.assertEqual(row.collected_at, now - timedelta(days=1))
             self.assertEqual(row.last_seen_at, now)
+
+    def test_unknown_cache_price_return_and_window(self):
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        target = now.date() + timedelta(days=7)
+        with SessionLocal() as db:
+            rid = db.query(Route).first().id
+            for hours, price, saved in [(0, 40869, True), (1, 40869, False),
+                                        (2, 50000, True), (3, 40869, True),
+                                        (4, 40869, False), (52, 40869, True)]:
+                with patch("app.services.collector.utcnow_naive", return_value=now + timedelta(hours=hours)):
+                    result = _persist_quote_and_check_alerts(db, rid, {"price": price, "is_cached": True}, target)
+                self.assertEqual(result, (saved, not saved, 0))
+                db.commit()
+            rows = db.query(PriceSnapshot).order_by(PriceSnapshot.collected_at).all()
+            self.assertEqual([r.price_kzt for r in rows], [40869, 50000, 40869, 40869])
+            self.assertEqual([r.seen_count for r in rows], [2, 1, 2, 1])
+            self.assertTrue(all(r.source_found_at is None and not r.is_fresh for r in rows))
 
     def test_observation_identity_distinguishes_context_and_source_time(self):
         now = datetime(2026, 11, 30, 10)
@@ -561,7 +578,7 @@ class CollectorAndDeduplicationTests(unittest.TestCase):
             ):
                 with self.subTest(change=change):
                     self.assertNotEqual(key, _compute_observation_key(1, {**base, **change}))
-            self.assertEqual(key, _compute_observation_key(1, {**base, "collected_at": now + timedelta(days=3)}))
+            self.assertNotEqual(key, _compute_observation_key(1, {**base, "collected_at": now + timedelta(days=3)}))
             first = normalize_and_validate_quote({**raw, "found_at": "2026-11-30T09:00:00Z"}, target)
             offset = normalize_and_validate_quote({**raw, "found_at": "2026-11-30T14:00:00+05:00"}, target)
             later = normalize_and_validate_quote({**raw, "found_at": "2026-11-30T09:01:00Z"}, target)
@@ -918,11 +935,32 @@ class AnalyticsFreshnessTests(unittest.TestCase):
             params = {"departure_date": self.target.isoformat()}
             history = client.get(path, params={**params, "only_fresh": False}).json()
             self.assertEqual(client.get(path, params=params).json(), [])
-        self.assertEqual([row["price_kzt"] for row in history], [10000, 20000, 10000])
-        self.assertEqual(history[0]["seen_count"], 2)
-        self.assertEqual(self.analytics()["observed_total_observations"], 3)
+        self.assertEqual([row["price_kzt"] for row in history], [10000, 20000, 10000, 10000])
+        self.assertEqual(history[0]["seen_count"], 1)
+        self.assertEqual(self.analytics()["observed_total_observations"], 4)
+        self.assertEqual(self.analytics()["latest_observed_price_kzt"], 10000)
         with SessionLocal() as db:
             self.assertEqual(db.query(PriceSnapshot).count(), 4)
+
+    def test_legacy_unknown_cache_groups_only_consecutive_within_window(self):
+        old = self.now - timedelta(hours=60)
+        for hours, price in [(0, 40869), (1, 40869), (2, 50000), (3, 40869),
+                             (4, 40869), (52, 40869)]:
+            stamp = old + timedelta(hours=hours)
+            self.add_snapshot(price, stamp, is_fresh=False, last_seen_at=stamp,
+                              observation_key=f"legacy-cache-{hours}")
+        with TestClient(app) as client:
+            history = client.get(f"/api/v1/routes/{self.rid}/history", params={
+                "departure_date": self.target.isoformat(), "only_fresh": False,
+            }).json()
+        self.assertEqual([row["price_kzt"] for row in history], [40869, 50000, 40869, 40869])
+        self.assertEqual([row["seen_count"] for row in history], [2, 1, 2, 1])
+        result = self.analytics()
+        self.assertEqual(result["latest_observed_price_kzt"], 40869)
+        self.assertEqual(result["observed_total_observations"], 4)
+        self.assertIsNone(result["current_min_price_kzt"])
+        with SessionLocal() as db:
+            self.assertEqual(db.query(PriceSnapshot).count(), 6)
 
     def mobile_contract_payloads(self):
         clock = datetime(2026, 12, 1, 12)

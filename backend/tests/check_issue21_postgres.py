@@ -44,7 +44,7 @@ def check_overlap(target, raw, legacy=False):
         route_id = route.id
         if legacy:
             normalized = normalize_and_validate_quote(raw, target)
-            normalized["collected_at"] -= timedelta(days=3)
+            normalized["collected_at"] -= timedelta(days=1)
             normalized["last_seen_at"] = normalized["collected_at"]
             db.add(PriceSnapshot(route_id=route_id, observation_key="legacy-issue21", **normalized))
             db.commit()
