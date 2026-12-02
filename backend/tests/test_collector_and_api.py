@@ -1082,6 +1082,82 @@ class ApiEndpointTests(unittest.TestCase):
             self.assertEqual(single.call_count, 2)
             self.assertEqual(automated.call_count, 6)
 
+    def test_authorized_collection_enforces_http_request_budgets(self):
+        cases = (
+            ("single", 2, 8, 2, 0),
+            ("travelpayouts", 3, 8, 3, 0),
+            ("serpapi", 5, 2, 0, 2),
+            ("hybrid", 2, 8, 2, 0),
+            ("hybrid", 13, 8, 12, 1),
+            ("hybrid", 20, 2, 12, 2),
+        )
+        for mode, budget, serp_budget, tp_expected, serp_expected in cases:
+            for failure in (False, True):
+                with self.subTest(mode=mode, budget=budget, failure=failure):
+                    _reset_database()
+                    counts = {"tp": 0, "serp": 0}
+
+                    def response(url, params=None):
+                        is_serp = "serpapi.com" in url
+                        counts["serp" if is_serp else "tp"] += 1
+                        payload = ({"search_metadata": {"status": "Success"}}
+                                   if is_serp else {"success": True, "data": []})
+                        return httpx.Response(503 if failure else 200, json=payload,
+                                              request=httpx.Request("GET", url))
+
+                    with TestClient(app) as client, patch.object(
+                        settings, "TRAVELPAYOUTS_TOKEN", "offline-tp"
+                    ), patch.object(settings, "SERPAPI_KEY", "offline-serp"), patch.object(
+                        settings, "MAX_REQUESTS_PER_RUN", budget
+                    ), patch.object(settings, "SERPAPI_MAX_REQUESTS_PER_RUN", serp_budget), patch(
+                        "app.services.collector.build_month_keys", return_value=[date.today().strftime("%Y-%m")]
+                    ), patch("app.services.collector.httpx.Client") as factory:
+                        factory.return_value.__enter__.return_value.get.side_effect = response
+                        result = client.post("/api/v1/collect", params={"mode": mode},
+                                             headers={"X-Collect-Token": "test-operator-secret"})
+                    self.assertEqual(result.status_code, 200)
+                    summary = result.json()
+                    expected = tp_expected + serp_expected
+                    self.assertEqual(counts, {"tp": tp_expected, "serp": serp_expected})
+                    self.assertEqual(summary["requests_made"], expected)
+                    self.assertEqual(summary["status"], "failed" if failure else "completed")
+                    self.assertEqual(summary["error_count"], expected if failure else 0)
+                    self.assertEqual(summary["empty_responses"], 0 if failure else expected)
+                    self.assertEqual(summary["snapshots_saved"], 0)
+                    with SessionLocal() as db:
+                        run = db.get(CollectionRun, summary["run_id"])
+                        self.assertEqual(run.requests_made, expected)
+                        self.assertEqual(run.status, summary["status"])
+                        self.assertEqual(db.query(PriceSnapshot).count(), 0)
+
+    def test_collection_without_credentials_or_budget_makes_no_http_requests(self):
+        cases = (
+            ("single", "", "", 80, 8, "skipped_no_token"),
+            ("hybrid", "", "", 80, 8, "skipped_no_token"),
+            ("single", "offline-tp", "", 0, 8, "skipped_budget"),
+            ("hybrid", "offline-tp", "offline-serp", 0, 8, "skipped_budget"),
+            ("serpapi", "", "offline-serp", 80, 0, "skipped_budget"),
+            ("hybrid", "", "offline-serp", 80, 0, "skipped_budget"),
+        )
+        for mode, tp, serp, budget, serp_budget, expected in cases:
+            with self.subTest(mode=mode, expected=expected):
+                with TestClient(app) as client, patch.object(
+                    settings, "TRAVELPAYOUTS_TOKEN", tp
+                ), patch.object(settings, "SERPAPI_KEY", serp), patch.object(
+                    settings, "MAX_REQUESTS_PER_RUN", budget
+                ), patch.object(settings, "SERPAPI_MAX_REQUESTS_PER_RUN", serp_budget), patch(
+                    "app.services.collector.httpx.Client"
+                ) as factory:
+                    response = client.post("/api/v1/collect", params={"mode": mode},
+                                           headers={"X-Collect-Token": "test-operator-secret"})
+                    factory.return_value.__enter__.return_value.get.assert_not_called()
+                self.assertEqual(response.status_code, 200)
+                summary = response.json()
+                self.assertEqual(summary["status"], expected)
+                self.assertEqual(summary["requests_made"], 0)
+                self.assertEqual(summary["empty_responses"], 0)
+                self.assertEqual(summary["snapshots_saved"], 0)
+
     def test_history_and_analytics_require_departure_date(self):
         target = date.today() + timedelta(days=7)
         other_date = target + timedelta(days=1)

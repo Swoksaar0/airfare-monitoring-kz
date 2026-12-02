@@ -555,11 +555,13 @@ def collect_prices_for_active_routes(db: Session, days_ahead: int = 7) -> dict:
         for route in routes:
             if requests_made >= settings.MAX_REQUESTS_PER_RUN:
                 break
-            requests_made += 1
             raw_quote = fetch_route_price_from_api(route.origin_iata, route.destination_iata, target_date)
+            if raw_quote.get("status") == "skipped_no_token":
+                break
+            requests_made += 1
             if "price" not in raw_quote:
                 status = raw_quote.get("status")
-                if status in ("no_offer", "skipped_no_token"):
+                if status == "no_offer":
                     empty_responses += 1
                 else:
                     error_count += 1
@@ -584,7 +586,12 @@ def collect_prices_for_active_routes(db: Session, days_ahead: int = 7) -> dict:
         run.error_count = error_count
         run.alerts_triggered = triggered_alerts
         if requests_made == 0:
-            run.status = "skipped_no_routes"
+            if not routes:
+                run.status = "skipped_no_routes"
+            elif settings.MAX_REQUESTS_PER_RUN <= 0:
+                run.status = "skipped_budget"
+            else:
+                run.status = "skipped_no_token"
         elif error_count > 0 and saved_count == 0 and duplicates_skipped == 0 and empty_responses == 0:
             run.status = "failed"
         elif error_count > 0:
@@ -828,7 +835,18 @@ def run_automated_collection(
             == "already_collected_today"
         )
         if requests_made == 0 and not serp_skipped_today:
-            run.status = "skipped_no_token"
+            if not routes:
+                run.status = "skipped_no_routes"
+            elif settings.MAX_REQUESTS_PER_RUN <= 0 or (
+                mode == "serpapi" and settings.SERPAPI_KEY
+                and settings.SERPAPI_MAX_REQUESTS_PER_RUN <= 0
+            ) or (
+                mode == "hybrid" and not settings.TRAVELPAYOUTS_TOKEN
+                and settings.SERPAPI_KEY and settings.SERPAPI_MAX_REQUESTS_PER_RUN <= 0
+            ):
+                run.status = "skipped_budget"
+            else:
+                run.status = "skipped_no_token"
         elif error_count > 0 and saved_count == 0 and duplicates_skipped == 0 and empty_responses == 0:
             run.status = "failed"
         elif error_count > 0:
