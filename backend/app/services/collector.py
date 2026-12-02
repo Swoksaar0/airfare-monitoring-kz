@@ -391,11 +391,12 @@ def _evaluate_alerts_list(alerts: list[PriceAlert], snapshot: PriceSnapshot) -> 
     ):
         return 0
     triggered = 0
+    price = Decimal(str(snapshot.price_kzt))
     for alert in alerts:
-        if float(snapshot.price_kzt) <= float(alert.threshold_kzt):
+        if price <= Decimal(str(alert.threshold_kzt)):
             if (
                 alert.last_notified_price_kzt is None
-                or float(snapshot.price_kzt) < float(alert.last_notified_price_kzt)
+                or price < Decimal(str(alert.last_notified_price_kzt))
             ):
                 alert.last_notified_price_kzt = snapshot.price_kzt
                 alert.last_notified_at = utcnow_naive()

@@ -125,6 +125,20 @@ class SourceTimeTests(unittest.TestCase):
                 self.assertIsNone(alert.last_notified_at)
 
 
+    def test_alert_comparison_preserves_decimal_values(self):
+        now = datetime(2026, 11, 30, 10, 0)
+        snapshot = PriceSnapshot(price_kzt=Decimal("25000.01"), source_found_at=now, is_fresh=True, is_demo=False)
+        with patch("app.services.collector.utcnow_naive", return_value=now):
+            below = PriceAlert(threshold_kzt=Decimal("25000.00"))
+            equal = PriceAlert(threshold_kzt=Decimal("25000.01"))
+            previous = PriceAlert(threshold_kzt=Decimal("25000.02"), last_notified_price_kzt=Decimal("25000.02"))
+            self.assertEqual(_evaluate_alerts_list([below, equal, previous], snapshot), 2)
+            self.assertIsNone(below.last_notified_price_kzt)
+            self.assertEqual(equal.last_notified_price_kzt, Decimal("25000.01"))
+            self.assertEqual(previous.last_notified_price_kzt, Decimal("25000.01"))
+            self.assertEqual(_evaluate_alerts_list([equal, previous], snapshot), 0)
+
+
 class MoneyValidationTests(unittest.TestCase):
     def test_valid_prices_preserve_exact_minor_units(self):
         for value, expected in ((1, "1.00"), ("0.01", "0.01"), ("24567.10", "24567.10"),
@@ -267,6 +281,39 @@ class ProviderFailureTests(unittest.TestCase):
         for result in self._calls(client):
             self.assertEqual(result["status"], "no_offer")
             self.assertNotIn("price", result)
+
+    def test_serpapi_success_without_flight_lists_is_no_offer(self):
+        target = date.today() + timedelta(days=7)
+        for payload, expected in (
+            ({"search_metadata": {"status": "Success"}}, "no_offer"),
+            ({"search_metadata": {"status": "Success"}, "best_flights": None}, "invalid_payload"),
+            ({"search_metadata": {"status": "Success"}, "other_flights": {}}, "invalid_payload"),
+            ({"search_metadata": {"status": "Error"}}, "provider_error"),
+            ({}, "invalid_payload"),
+        ):
+            with self.subTest(payload=payload):
+                client = MagicMock()
+                client.get.return_value.json.return_value = payload
+                result = fetch_serpapi_google_flights_quotes(
+                    "ALA", "NQZ", target, "offline-token", client=client
+                )
+                self.assertEqual(result["status"], expected)
+                self.assertEqual(result["quotes"], [])
+                self.assertNotIn("cheapest", result)
+
+    def test_serpapi_no_offer_is_not_a_collection_error(self):
+        _reset_database()
+        with SessionLocal() as db, patch.object(settings, "SERPAPI_KEY", "offline-token"), patch.object(
+            settings, "SERPAPI_MAX_REQUESTS_PER_RUN", 1
+        ), patch("app.services.collector.httpx.Client") as factory:
+            factory.return_value.__enter__.return_value.get.return_value.json.return_value = {
+                "search_metadata": {"status": "Success"}
+            }
+            result = run_automated_collection(db, mode="serpapi", trigger_mode="test")
+            self.assertEqual(result["status"], "completed")
+            self.assertEqual(result["error_count"], 0)
+            self.assertEqual(result["empty_responses"], 1)
+            self.assertEqual(db.query(PriceSnapshot).count(), 0)
 
     def test_failed_provider_runs_do_not_write_snapshots(self):
         _reset_database()

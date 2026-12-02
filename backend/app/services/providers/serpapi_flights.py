@@ -115,7 +115,9 @@ def fetch_serpapi_google_flights_quotes(
         return provider_failure("serpapi_google_flights", reason="Provider reported unsuccessful search")
 
     buckets = [payload[key] for key in ("best_flights", "other_flights") if key in payload]
-    if not buckets or any(not isinstance(items, list) for items in buckets):
+    if any(not isinstance(items, list) for items in buckets) or (
+        not buckets and not (isinstance(metadata, dict) and metadata.get("status") == "Success")
+    ):
         return provider_failure("serpapi_google_flights", status="invalid_payload", reason="Expected flight lists")
     itineraries = [item for items in buckets for item in items]
 
