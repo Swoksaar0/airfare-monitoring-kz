@@ -1,5 +1,7 @@
 # Project management and risks
 
+> **2 December 2026:** this document retains the October plan and original deadlines for traceability. The [risk and milestone update](#2-december-2026-risk-and-milestone-update) records the newer candidate evidence and remaining gates.
+
 **Baseline:** 24 October 2026; technical evidence recorded, student/supervisor agreement pending.  
 **Related issue:** [#8](https://github.com/Swoksaar0/airfare-monitoring-kz/issues/8). [Project board](https://github.com/users/Swoksaar0/projects/2/views/1).
 
@@ -64,3 +66,21 @@ GitHub Projects is the team's selected alternative tracker. Issue descriptions h
 ## Submission and completion gate
 
 Before submission, both students check proposal, source analysis, comparisons, requirements, editable diagrams/exports, Flutter walkthrough, verification outcomes, risks, real human feedback and links. Link unresolved defects rather than concealing them. Agree what is submitted and record the reviewers; only then create the exact pre-defense-1 revision/tag. Do not move a submitted tag. No supervisor approval, completed user study, production deployment or final acceptance is asserted by this package.
+
+## 2 December 2026: risk and milestone update
+
+Local implementation of #20–#22 is published in open PRs #24–#26. The cumulative candidate is a728abe; local regression checks 56/56, adapted diagnostics 16/16 and isolated PostgreSQL rollback checks 4/4 were recorded before the final commit. No final peer approval, production migration, deployment or merged state is claimed. See [verification results](VERIFICATION_RESULTS.md#2-december-2026-backend-repair-evidence). Original risk scores above are retained as October assessments; the residual risks below are proposed qualitative ratings for team review, not measured probabilities.
+
+| Risk | December residual L x I | Evidence and remaining response / closure gate | Owner |
+| --- | --- | --- | --- |
+| R1 Invalid observations | 2 x 3 = 6 | Local provider/time/money checks pass; #24 review, Neon migration and source-semantic checks remain | Bekbauly / Dinmukhammed |
+| R2 Uncontrolled collection | 2 x 3 = 6 | Local authorization/budget checks pass; daily guard counts failed and empty attempts, but crashes/force override can consume quota; verify deployment configuration and provider-side limits | Bekbauly / Dinmukhammed |
+| R3 Misleading history | 2 x 3 = 6 | Local date/dedup/analytics tests and PG concurrency pass; deployed history and Flutter fixture still require validation | Both |
+| R4 Source access and coverage | 2 x 3 = 6 | Local collector is accumulating cached prices; record permissions, quota and measured fixed-date coverage, not full market coverage | Bekbauly |
+| R5 Insufficient independent history | 3 x 2 = 6 | 1,259 local physical snapshots / 2,004 daily sightings reported on 2 December; time span, independence and eligible labels not yet audited; defer ML if insufficient | Bekbauly |
+| R6 Client/server mismatch | 2 x 2 = 4 | Backend fixture passes; execute Flutter consumer fixture and actual API/native flow | Dinmukhammed |
+| R7 Notification expectation | 3 x 2 = 6 | State updates tested; no delivered push evidence; retain limitation and verify delivery separately | Both |
+| R8 Missing human evidence | 3 x 3 = 9 | Real supervisor/user evidence and formal peer review still required; record actual comments | Both |
+| R9 Release/access and recoverability | 2 x 3 = 6 | Keep historical revisions; check board/access, clean setup, backup restore and agreed submission revision before release | Both |
+
+M1/M2 are implementation-ready for review, not accepted. M3 local collection is in progress on a separate legacy backend; do not confuse it with a validated production pilot. M4/M5 remain planned. Documentation Issue #14 can proceed on an independent branch based on the documentation draft; it must preserve original evidence and clearly distinguish newer candidate checks from deployment acceptance. After team review, reconcile the documentation with merged backend/mobile revisions and collect the remaining evidence. No changes to existing issue deadlines, board fields or submitted tags are implied.

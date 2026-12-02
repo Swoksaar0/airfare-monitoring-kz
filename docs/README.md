@@ -1,5 +1,7 @@
 # First pre-defense documentation
 
+> **December update:** the October checkpoint is preserved; see the [updated verification plan](VERIFICATION_PLAN.md#2-december-2026-verification-and-evaluation-addendum), [repair evidence](VERIFICATION_RESULTS.md#2-december-2026-backend-repair-evidence) and [risk update](PROJECT_PLAN.md#2-december-2026-risk-and-milestone-update).
+
 Prepared on 23 October 2026 for the 24 October checkpoint. All documents are drafts for review by both students and the supervisor. A document being present does not mean that its acceptance criteria or review have been completed.
 
 | Material | File | Related issue |
@@ -36,3 +38,5 @@ The review contains attributed literature findings and proposed project inferenc
 
 
 Verification updated on 24 October: Flutter has 17 passing checks; backend diagnostics record 6 PASS and 10 FAIL. See the linked results for limits and open defects #20–#22.
+
+The December material documents open backend candidate PRs #24–#26, not a merged release. Existing documentation and Flutter draft review gates remain.
