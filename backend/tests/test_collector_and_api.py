@@ -1,6 +1,7 @@
 import atexit
 import contextlib
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
 import io
 import json
 import os
@@ -9,6 +10,8 @@ import shutil
 import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
+
+import httpx
 
 _TEST_TMPDIR = Path(tempfile.mkdtemp(prefix="kz-airfare-tests-"))
 atexit.register(lambda: shutil.rmtree(_TEST_TMPDIR, ignore_errors=True))
@@ -28,6 +31,13 @@ from app.models import CollectionRun, PriceAlert, PriceSnapshot, Route  # noqa: 
 from app import cli  # noqa: E402
 from app.services.collector import (  # noqa: E402
     collect_prices_for_active_routes,
+    fetch_travelpayouts_month_quotes,
+    fetch_route_price_from_api,
+    normalize_and_validate_quote,
+    _evaluate_alerts_list,
+    _persist_quote_and_check_alerts,
+    _persist_quote_batched,
+    _compute_observation_key,
     run_automated_collection,
     seed_initial_routes,
 )
@@ -72,6 +82,340 @@ class SchedulePlanTests(unittest.TestCase):
         targets = build_target_dates(date(2026, 11, 30), include_rolling=True, weeks_ahead=4)
         self.assertEqual(targets, sorted(set(targets)))
         self.assertIn(date(2026, 12, 7), targets)
+
+
+class SourceTimeTests(unittest.TestCase):
+    def test_unknown_or_invalid_source_time_is_not_fresh(self):
+        now = datetime(2026, 11, 30, 10, 0)
+        for value in (None, "", "invalid", "2026-11-30", "2026-11-30T09:00:00"):
+            with self.subTest(value=value), patch("app.services.collector.utcnow_naive", return_value=now):
+                quote = normalize_and_validate_quote(
+                    {"price": 20000, "found_at": value, "provider_fresh_window_hours": 1},
+                    now.date() + timedelta(days=7),
+                )
+                self.assertIsNone(quote["source_found_at"])
+                self.assertFalse(quote["is_fresh"])
+
+    def test_explicit_source_time_is_normalized_and_checked(self):
+        now = datetime(2026, 11, 30, 10, 0)
+        cases = (
+            ("2026-11-30T15:00:00+05:00", True),
+            ("2026-11-30T10:00:00Z", True),
+            ("2026-11-30T10:00:01Z", False),
+            ("2026-11-28T10:00:00Z", True),
+            ("2026-11-28T09:59:59Z", False),
+        )
+        with patch.object(settings, "CACHE_FRESHNESS_HOURS", 48):
+            for value, expected in cases:
+                with self.subTest(value=value), patch("app.services.collector.utcnow_naive", return_value=now):
+                    quote = normalize_and_validate_quote(
+                        {"price": 20000, "found_at": value}, now.date() + timedelta(days=7)
+                    )
+                    self.assertEqual(quote["is_fresh"], expected)
+                    if expected and value.startswith("2026-11-30"):
+                        self.assertEqual(quote["source_found_at"], now)
+
+    def test_alerts_ignore_legacy_unverified_or_expired_source_times(self):
+        now = datetime(2026, 11, 30, 10, 0)
+        for value in (None, now + timedelta(seconds=1), now - timedelta(hours=49)):
+            with self.subTest(value=value), patch("app.services.collector.utcnow_naive", return_value=now), patch.object(settings, "CACHE_FRESHNESS_HOURS", 48):
+                snapshot = PriceSnapshot(price_kzt=20000, source_found_at=value, is_fresh=True, is_demo=False)
+                alert = PriceAlert(threshold_kzt=25000)
+                self.assertEqual(_evaluate_alerts_list([alert], snapshot), 0)
+                self.assertIsNone(alert.last_notified_at)
+
+
+    def test_alert_comparison_preserves_decimal_values(self):
+        now = datetime(2026, 11, 30, 10, 0)
+        snapshot = PriceSnapshot(price_kzt=Decimal("25000.01"), source_found_at=now, is_fresh=True, is_demo=False)
+        with patch("app.services.collector.utcnow_naive", return_value=now):
+            below = PriceAlert(threshold_kzt=Decimal("25000.00"))
+            equal = PriceAlert(threshold_kzt=Decimal("25000.01"))
+            previous = PriceAlert(threshold_kzt=Decimal("25000.02"), last_notified_price_kzt=Decimal("25000.02"))
+            self.assertEqual(_evaluate_alerts_list([below, equal, previous], snapshot), 2)
+            self.assertIsNone(below.last_notified_price_kzt)
+            self.assertEqual(equal.last_notified_price_kzt, Decimal("25000.01"))
+            self.assertEqual(previous.last_notified_price_kzt, Decimal("25000.01"))
+            self.assertEqual(_evaluate_alerts_list([equal, previous], snapshot), 0)
+
+
+class MoneyValidationTests(unittest.TestCase):
+    def test_valid_prices_preserve_exact_minor_units(self):
+        for value, expected in ((1, "1.00"), ("0.01", "0.01"), ("24567.10", "24567.10"),
+                                (Decimal("123.4500"), "123.45"), (10000000, "10000000.00")):
+            with self.subTest(value=value):
+                quote = normalize_and_validate_quote({"price": value, "currency": "kzt"}, date.today())
+                self.assertIsInstance(quote["price_kzt"], Decimal)
+                self.assertEqual(str(quote["price_kzt"]), expected)
+
+    def test_invalid_prices_are_rejected_without_rounding(self):
+        values = (None, True, False, 0, -1, "NaN", "sNaN", "Infinity", "-Infinity",
+                  float("nan"), float("inf"), "10000000.01", "0.001", "1.005",
+                  "100.00000000000000001", "invalid", [], {})
+        for value in values:
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                normalize_and_validate_quote({"price": value}, date.today())
+
+    def test_unsupported_currency_is_rejected(self):
+        with self.assertRaises(ValueError):
+            normalize_and_validate_quote({"price": 20000, "currency": "USD"}, date.today())
+
+    def test_monthly_batch_keeps_valid_quote_and_reports_invalid_prices(self):
+        today = date(2026, 12, 1)
+        dep = "2026-12-07T08:00:00+05:00"
+        payload = {"currency": "kzt", "data": [
+            {"departure_at": dep, "price": value}
+            for value in ("broken", -10, "NaN", "20000.001", "21000.00", "20000.25")
+        ]}
+        client = MagicMock()
+        client.get.return_value = httpx.Response(200, json=payload, request=httpx.Request("GET", "https://example.invalid"))
+        with patch.object(settings, "TRAVELPAYOUTS_TOKEN", "test-token"):
+            result = fetch_travelpayouts_month_quotes("ALA", "NQZ", "2026-12", today, client)
+            self.assertEqual(result["status"], "ok")
+            self.assertEqual(result["invalid_prices"], 4)
+            self.assertEqual(len(result["quotes"]), 1)
+            self.assertEqual(result["quotes"][0]["price"], Decimal("20000.25"))
+            client.get.return_value = httpx.Response(
+                200, content=b'{"currency":"kzt","data":[{"departure_at":"2026-12-07","price":100.00000000000000001}]}',
+                request=httpx.Request("GET", "https://example.invalid"),
+            )
+            result = fetch_travelpayouts_month_quotes("ALA", "NQZ", "2026-12", today, client)
+            self.assertEqual(result["status"], "invalid_payload")
+            self.assertEqual(result["invalid_prices"], 1)
+            self.assertEqual(result["quotes"], [])
+
+    def test_serpapi_rejects_invalid_prices_before_selection(self):
+        target = date.today() + timedelta(days=7)
+        leg = {"departure_airport": {"id": "ALA"}, "arrival_airport": {"id": "NQZ"}}
+        payload = {"best_flights": [
+            {"price": value, "flights": [leg]}
+            for value in (True, "NaN", "0.005", 10000001, "21000.01", 20000)
+        ]}
+        client = MagicMock()
+        client.get.return_value.json.return_value = payload
+        result = fetch_serpapi_google_flights_quotes("ALA", "NQZ", target, "test-token", client=client)
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["invalid_prices"], 4)
+        self.assertEqual(len(result["quotes"]), 2)
+        self.assertEqual(result["cheapest"]["price"], Decimal("20000.00"))
+        payload["best_flights"] = payload["best_flights"][:4]
+        result = fetch_serpapi_google_flights_quotes("ALA", "NQZ", target, "test-token", client=client)
+        self.assertEqual(result["status"], "invalid_payload")
+        self.assertEqual(result["quotes"], [])
+
+    def test_batch_invalid_prices_do_not_abort_valid_database_writes(self):
+        _reset_database()
+        target = date.today() + timedelta(days=7)
+        with SessionLocal() as db:
+            routes = db.query(Route).order_by(Route.id).all()
+            for route in routes[1:]:
+                route.is_active = False
+            db.commit()
+            payload = {"currency": "kzt", "data": [
+                {"departure_at": target.isoformat(), "price": value}
+                for value in ("bad", "22000.25")
+            ]}
+            def response(url, params=None):
+                data = payload if params["departure_at"] == target.strftime("%Y-%m") else {"data": []}
+                return httpx.Response(200, json=data, request=httpx.Request("GET", "https://example.invalid"))
+            with patch.object(settings, "TRAVELPAYOUTS_TOKEN", "test-token"), patch("app.services.collector.httpx.Client") as client:
+                client.return_value.__enter__.return_value.get.side_effect = response
+                result = run_automated_collection(db, mode="travelpayouts", trigger_mode="test")
+            self.assertEqual(result["status"], "partial")
+            self.assertEqual(result["snapshots_saved"], 1)
+            self.assertEqual(result["error_count"], 1)
+            saved = db.query(PriceSnapshot).one()
+            self.assertEqual(Decimal(str(saved.price_kzt)), Decimal("22000.25"))
+
+
+class ProviderFailureTests(unittest.TestCase):
+    def _calls(self, client):
+        target = date.today() + timedelta(days=7)
+        with patch.object(settings, "TRAVELPAYOUTS_TOKEN", "secret-test-token"), patch(
+            "app.services.collector.httpx.Client"
+        ) as factory:
+            factory.return_value.__enter__.return_value = client
+            yield fetch_route_price_from_api("ALA", "NQZ", target)
+            yield fetch_travelpayouts_month_quotes("ALA", "NQZ", target.strftime("%Y-%m"), client=client)
+        yield fetch_serpapi_google_flights_quotes("ALA", "NQZ", target, "secret-test-token", client=client)
+
+    def test_http_and_timeout_errors_do_not_expose_credentials(self):
+        request = httpx.Request("GET", "https://example.invalid/?token=secret-test-token")
+        for error in (
+            httpx.HTTPStatusError("secret-test-token", request=request, response=httpx.Response(429, request=request)),
+            httpx.ReadTimeout("secret-test-token", request=request),
+        ):
+            client = MagicMock()
+            client.get.side_effect = error
+            for result in self._calls(client):
+                self.assertEqual(result["status"], "provider_error")
+                self.assertNotIn("price", result)
+                self.assertEqual(result["quotes"], [])
+                self.assertNotIn("secret-test-token", str(result))
+
+    def test_invalid_json_and_non_object_payloads_are_not_empty_searches(self):
+        request = httpx.Request("GET", "https://example.invalid")
+        for body in (b"not json", b"null", b"[]", b'"error"', b"{}"):
+            client = MagicMock()
+            client.get.return_value = httpx.Response(200, content=body, request=request)
+            for result in self._calls(client):
+                self.assertEqual(result["status"], "invalid_payload")
+                self.assertNotIn("price", result)
+                self.assertEqual(result["quotes"], [])
+
+    def test_provider_declared_failure_overrides_fare_data(self):
+        client = MagicMock()
+        client.get.return_value.json.return_value = {
+            "success": False, "error": "secret-test-token",
+            "data": [{"price": 10000}], "best_flights": [{"price": 10000}],
+        }
+        for result in self._calls(client):
+            self.assertEqual(result["status"], "provider_error")
+            self.assertNotIn("price", result)
+            self.assertEqual(result["quotes"], [])
+            self.assertNotIn("secret-test-token", str(result))
+
+    def test_explicit_empty_searches_remain_no_offer(self):
+        client = MagicMock()
+        client.get.return_value.json.return_value = {"success": True, "data": [], "best_flights": []}
+        for result in self._calls(client):
+            self.assertEqual(result["status"], "no_offer")
+            self.assertNotIn("price", result)
+
+    def test_serpapi_success_without_flight_lists_is_no_offer(self):
+        target = date.today() + timedelta(days=7)
+        for payload, expected in (
+            ({"search_metadata": {"status": "Success"}}, "no_offer"),
+            ({"search_metadata": {"status": "Success"}, "best_flights": None}, "invalid_payload"),
+            ({"search_metadata": {"status": "Success"}, "other_flights": {}}, "invalid_payload"),
+            ({"search_metadata": {"status": "Error"}}, "provider_error"),
+            ({}, "invalid_payload"),
+        ):
+            with self.subTest(payload=payload):
+                client = MagicMock()
+                client.get.return_value.json.return_value = payload
+                result = fetch_serpapi_google_flights_quotes(
+                    "ALA", "NQZ", target, "offline-token", client=client
+                )
+                self.assertEqual(result["status"], expected)
+                self.assertEqual(result["quotes"], [])
+                self.assertNotIn("cheapest", result)
+
+    def test_serpapi_no_offer_is_not_a_collection_error(self):
+        _reset_database()
+        with SessionLocal() as db, patch.object(settings, "SERPAPI_KEY", "offline-token"), patch.object(
+            settings, "SERPAPI_MAX_REQUESTS_PER_RUN", 1
+        ), patch("app.services.collector.httpx.Client") as factory:
+            factory.return_value.__enter__.return_value.get.return_value.json.return_value = {
+                "search_metadata": {"status": "Success"}
+            }
+            result = run_automated_collection(db, mode="serpapi", trigger_mode="test")
+            self.assertEqual(result["status"], "completed")
+            self.assertEqual(result["error_count"], 0)
+            self.assertEqual(result["empty_responses"], 1)
+            self.assertEqual(db.query(PriceSnapshot).count(), 0)
+
+    def test_failed_provider_runs_do_not_write_snapshots(self):
+        _reset_database()
+        with SessionLocal() as db, patch.object(settings, "TRAVELPAYOUTS_TOKEN", "test-token"), patch.object(
+            settings, "SERPAPI_KEY", "test-token"
+        ), patch("app.services.collector.httpx.Client") as factory:
+            factory.return_value.__enter__.return_value.get.return_value.json.return_value = {"error": "quota exceeded"}
+            for mode in ("travelpayouts", "serpapi"):
+                result = run_automated_collection(db, mode=mode, trigger_mode="test")
+                self.assertEqual(result["status"], "failed")
+                self.assertGreater(result["error_count"], 0)
+                self.assertEqual(result["snapshots_saved"], 0)
+                self.assertEqual(result["empty_responses"], 0)
+                self.assertEqual(db.query(PriceSnapshot).count(), 0)
+
+
+class DemoIsolationTests(unittest.TestCase):
+    def setUp(self):
+        _reset_database()
+        self.now = datetime.now(timezone.utc).replace(tzinfo=None)
+        self.target = self.now.date() + timedelta(days=7)
+        with SessionLocal() as db:
+            self.rid = db.query(Route).order_by(Route.id).first().id
+
+    def test_demo_rows_are_excluded_from_history_analytics_and_status(self):
+        with SessionLocal() as db:
+            db.add_all([
+                PriceSnapshot(route_id=self.rid, departure_date=self.target,
+                              price_kzt=24000, is_demo=False, is_fresh=True,
+                              source_found_at=self.now, collected_at=self.now,
+                              days_before_departure=7),
+                PriceSnapshot(route_id=self.rid, departure_date=self.target,
+                              price_kzt=100, is_demo=True, is_fresh=True,
+                              source_found_at=self.now, collected_at=self.now + timedelta(seconds=1),
+                              days_before_departure=7),
+                PriceSnapshot(route_id=self.rid, departure_date=self.target + timedelta(days=1),
+                              price_kzt=100, is_demo=True, is_fresh=True,
+                              days_before_departure=8),
+            ])
+            db.commit()
+        with TestClient(app) as client:
+            for fresh in (True, False):
+                response = client.get(f"/api/v1/routes/{self.rid}/history",
+                                      params={"only_fresh": fresh})
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual([r["price_kzt"] for r in response.json()], [24000])
+            response = client.get(f"/api/v1/routes/{self.rid}/analytics",
+                                  params={"departure_date": self.target.isoformat()})
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()["current_min_price_kzt"], 24000)
+            self.assertEqual(response.json()["total_observations"], 1)
+        status = cli.cmd_status()
+        self.assertEqual(status["snapshots_count"], 1)
+        self.assertEqual(status["distinct_route_date_cohorts"], 1)
+
+    def test_synthetic_quotes_cannot_be_persisted_or_trigger_alerts(self):
+        with SessionLocal() as db:
+            for flag in ("is_synthetic", "is_demo"):
+                raw = {"price": 100, flag: True}
+                with self.assertRaises(ValueError):
+                    _persist_quote_and_check_alerts(db, self.rid, raw, self.target)
+                with self.assertRaises(ValueError):
+                    _persist_quote_batched(db, self.rid, raw, self.target, None, {}, {}, {})
+            alert = PriceAlert(route_id=self.rid, departure_date=self.target, threshold_kzt=20000)
+            demo = PriceSnapshot(price_kzt=100, is_demo=True, is_fresh=True, source_found_at=self.now)
+            self.assertEqual(_evaluate_alerts_list([alert], demo), 0)
+            self.assertIsNone(alert.last_notified_price_kzt)
+            self.assertEqual(db.query(PriceSnapshot).count(), 0)
+
+    def test_legacy_demo_does_not_suppress_real_cached_quote(self):
+        raw = {"price": 24000, "provider": "travelpayouts", "is_cached": True}
+        with SessionLocal() as db:
+            demo = PriceSnapshot(route_id=self.rid, departure_date=self.target,
+                                 price_kzt=24000, is_demo=True, is_fresh=True,
+                                 collected_at=self.now, days_before_departure=7)
+            db.add(demo)
+            db.commit()
+            result = _persist_quote_and_check_alerts(db, self.rid, raw, self.target)
+            self.assertEqual(result, (True, False, 0))
+            db.commit()
+            self.assertEqual(demo.seen_count, 1)
+            self.assertEqual(db.query(PriceSnapshot).filter_by(is_demo=False).count(), 1)
+            slot = (self.rid, self.target, "travelpayouts")
+            result = _persist_quote_batched(db, self.rid, raw, self.target, None, {}, {slot: demo}, {})
+            self.assertEqual(result, (True, False, 0))
+            db.rollback()
+
+    def test_demo_key_collision_is_not_counted_as_real_observation(self):
+        raw = {"price": 24000, "found_at": self.now.isoformat() + "Z"}
+        normalized = normalize_and_validate_quote(raw, self.target)
+        key = _compute_observation_key(self.rid, normalized)
+        normalized["is_demo"] = True
+        with SessionLocal() as db:
+            demo = PriceSnapshot(route_id=self.rid, observation_key=key, **normalized)
+            db.add(demo)
+            db.commit()
+            with self.assertRaises(ValueError):
+                _persist_quote_and_check_alerts(db, self.rid, raw, self.target)
+            with self.assertRaises(ValueError):
+                _persist_quote_batched(db, self.rid, raw, self.target, None, {key: demo}, {}, {})
+            self.assertEqual(demo.seen_count, 1)
+            self.assertEqual(db.query(PriceSnapshot).filter_by(is_demo=False).count(), 0)
 
 
 class CollectorAndDeduplicationTests(unittest.TestCase):
@@ -151,7 +495,7 @@ class CollectorAndDeduplicationTests(unittest.TestCase):
                 self.assertEqual(len(snapshots), 2)
                 self.assertIsNone(snapshots[0].source_found_at)
                 self.assertIsNotNone(snapshots[0].flight_departure_at)
-                self.assertTrue(snapshots[0].is_fresh)
+                self.assertFalse(snapshots[0].is_fresh)
                 self.assertTrue(snapshots[0].is_cached)
                 self.assertEqual(snapshots[0].seen_count, 1)
 
@@ -174,6 +518,7 @@ class CollectorAndDeduplicationTests(unittest.TestCase):
         utc_today = datetime.now(timezone.utc).date()
         dep_date = utc_today + timedelta(days=6)
         dep_str = dep_date.isoformat()
+        found_at = datetime.now(timezone.utc).isoformat()
 
         with SessionLocal() as db:
             routes = db.query(Route).order_by(Route.id.asc()).all()
@@ -201,6 +546,7 @@ class CollectorAndDeduplicationTests(unittest.TestCase):
                         "airline": "FS",
                         "flight_number": "7051",
                         "departure_at": f"{dep_str}T08:15:00+05:00",
+                        "found_at": found_at,
                         "transfers": 0,
                     }
                 ]
@@ -354,6 +700,75 @@ class SerpApiAdapterTests(unittest.TestCase):
                 db, mode="serpapi", trigger_mode="test", force_serpapi=True
             )
             self.assertEqual(forced["tiers"]["serpapi_google_flights"]["requests"], 2)
+
+
+class AnalyticsFreshnessTests(unittest.TestCase):
+    def setUp(self):
+        _reset_database()
+        self.now = datetime.now(timezone.utc).replace(tzinfo=None)
+        self.target = self.now.date() + timedelta(days=7)
+        with SessionLocal() as db:
+            self.rid = db.query(Route).order_by(Route.id).first().id
+
+    def add_snapshot(self, price, collected_at, source_found_at=None, **kwargs):
+        with SessionLocal() as db:
+            db.add(PriceSnapshot(route_id=self.rid, departure_date=self.target,
+                                 price_kzt=price, collected_at=collected_at,
+                                 source_found_at=source_found_at, days_before_departure=7,
+                                 **kwargs))
+            db.commit()
+
+    def test_history_rechecks_source_time_without_changing_database(self):
+        self.add_snapshot(20000, self.now - timedelta(minutes=3), is_fresh=True)
+        self.add_snapshot(21000, self.now - timedelta(minutes=2),
+                          self.now - timedelta(hours=settings.CACHE_FRESHNESS_HOURS + 1), is_fresh=True)
+        self.add_snapshot(22000, self.now - timedelta(minutes=1),
+                          self.now + timedelta(hours=1), is_fresh=True)
+        self.add_snapshot(23000, self.now, self.now, is_fresh=True)
+        with TestClient(app) as client:
+            path = f"/api/v1/routes/{self.rid}/history"
+            params = {"departure_date": self.target.isoformat()}
+            strict = client.get(path, params=params).json()
+            self.assertEqual([row["price_kzt"] for row in strict], [23000])
+            all_rows = client.get(path, params={**params, "only_fresh": False}).json()
+            self.assertEqual([row["is_fresh"] for row in all_rows], [False, False, False, True])
+        with SessionLocal() as db:
+            self.assertEqual(db.query(PriceSnapshot).filter_by(is_fresh=True).count(), 4)
+
+    def test_cached_only_analytics_exposes_observations_without_current_price(self):
+        self.add_snapshot(24000, self.now - timedelta(hours=2), is_fresh=False)
+        self.add_snapshot(20000, self.now, is_fresh=True)
+        self.add_snapshot(100, self.now, is_fresh=True, is_demo=True)
+        with TestClient(app) as client:
+            response = client.get(f"/api/v1/routes/{self.rid}/analytics",
+                                  params={"departure_date": self.target.isoformat()})
+        self.assertEqual(response.status_code, 200)
+        result = response.json()
+        self.assertIsNone(result["current_min_price_kzt"])
+        self.assertIsNone(result["historical_median_kzt"])
+        self.assertEqual(result["price_assessment"], "INSUFFICIENT_DATA")
+        self.assertEqual(result["total_observations"], 0)
+        self.assertEqual(result["latest_observed_price_kzt"], 20000)
+        self.assertEqual(result["observed_historical_median_kzt"], 24000)
+        self.assertEqual(result["observed_total_observations"], 2)
+        self.assertFalse(result["latest_observed_is_fresh"])
+        self.assertEqual(result["latest_observed_provider"], "travelpayouts")
+
+    def test_verified_and_unverified_analytics_stay_distinct(self):
+        prior = self.now - timedelta(hours=2)
+        self.add_snapshot(25000, prior, prior, is_fresh=True, provider="serpapi_google_flights")
+        self.add_snapshot(22000, self.now - timedelta(hours=1), self.now - timedelta(hours=1),
+                          is_fresh=True, provider="serpapi_google_flights")
+        self.add_snapshot(19000, self.now, is_fresh=False)
+        with TestClient(app) as client:
+            result = client.get(f"/api/v1/routes/{self.rid}/analytics",
+                                params={"departure_date": self.target.isoformat()}).json()
+        self.assertEqual(result["current_min_price_kzt"], 22000)
+        self.assertEqual(result["historical_median_kzt"], 25000)
+        self.assertEqual(result["total_observations"], 2)
+        self.assertEqual(result["latest_observed_price_kzt"], 19000)
+        self.assertFalse(result["latest_observed_is_fresh"])
+        self.assertEqual(result["observed_total_observations"], 3)
 
 
 class ApiEndpointTests(unittest.TestCase):

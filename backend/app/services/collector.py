@@ -1,14 +1,15 @@
 from datetime import date, datetime, timedelta, timezone
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from decimal import Decimal
 import hashlib
 import json
-import math
 from typing import Optional
 import httpx
 from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.models import CollectionRun, PriceAlert, PriceSnapshot, Route, utcnow_naive
+from app.money import validate_quote_price
+from app.services.providers.responses import provider_failure, travelpayouts_data
 from app.services.providers.serpapi_flights import fetch_serpapi_google_flights_quotes
 from app.services.schedule_plan import (
     ANCHOR_ROUTE_PAIRS,
@@ -66,22 +67,27 @@ def _parse_utc_naive(value: str) -> datetime:
     return dt
 
 
-def _validate_price_kzt(raw_price: object) -> float:
-    if raw_price is None or isinstance(raw_price, bool):
-        raise ValueError("Invalid quote price: missing or boolean")
+def _parse_source_time(value: object) -> Optional[datetime]:
+    # A source timestamp must identify an unambiguous instant.
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
     try:
-        numeric = float(raw_price)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"Invalid quote price: {raw_price}") from exc
-    if not math.isfinite(numeric) or numeric <= 0 or numeric > 10_000_000:
-        raise ValueError(f"Out-of-range or non-finite quote price: {raw_price}")
-    try:
-        quantized = Decimal(str(numeric)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-    except InvalidOperation as exc:
-        raise ValueError(f"Invalid decimal quote price: {raw_price}") from exc
-    if quantized <= 0:
-        raise ValueError("Quote price must be strictly positive")
-    return float(quantized)
+        dt = datetime.fromisoformat(text)
+        if dt.tzinfo is None or dt.utcoffset() is None:
+            return None
+        return dt.astimezone(timezone.utc).replace(tzinfo=None)
+    except (ValueError, OverflowError):
+        return None
+
+
+def _source_time_is_fresh(source_time: Optional[datetime], now: datetime) -> bool:
+    if source_time is None:
+        return False
+    age = now - source_time
+    return timedelta(0) <= age <= timedelta(hours=settings.CACHE_FRESHNESS_HOURS)
 
 
 def _clean_optional_str(value: object, upper: bool = False, max_len: Optional[int] = None) -> Optional[str]:
@@ -98,27 +104,17 @@ def _clean_optional_str(value: object, upper: bool = False, max_len: Optional[in
 
 
 def normalize_and_validate_quote(raw_item: dict, target_date: date) -> dict:
-    if raw_item.get("is_synthetic"):
+    if raw_item.get("is_synthetic") or raw_item.get("is_demo"):
         raise ValueError("Synthetic quotes are not allowed in real observation normalization")
 
-    price_kzt = _validate_price_kzt(raw_item.get("price"))
+    price_kzt = validate_quote_price(raw_item.get("price"))
     currency = str(raw_item.get("currency") or "KZT").strip().upper()
     if currency != "KZT":
         raise ValueError(f"Unsupported currency: {currency}")
 
     now = utcnow_naive()
-    found_at_raw = raw_item.get("found_at")
-    if found_at_raw not in (None, ""):
-        source_found_at: Optional[datetime] = _parse_utc_naive(str(found_at_raw))
-        age_seconds = (now - source_found_at).total_seconds()
-        if age_seconds < -5:
-            is_fresh = False
-        else:
-            is_fresh = (age_seconds / 3600.0) <= settings.CACHE_FRESHNESS_HOURS
-    else:
-        source_found_at = None
-        window = raw_item.get("provider_fresh_window_hours")
-        is_fresh = bool(window is not None and float(window) <= settings.CACHE_FRESHNESS_HOURS)
+    source_found_at = _parse_source_time(raw_item.get("found_at"))
+    is_fresh = _source_time_is_fresh(source_found_at, now)
 
     flight_dep_raw = raw_item.get("flight_departure_at")
     flight_departure_at: Optional[datetime] = (
@@ -171,7 +167,6 @@ def _travelpayouts_item_to_raw_quote(item: dict, origin: str, destination: str, 
         "found_at": item.get("found_at"),
         "flight_departure_at": item.get("departure_at"),
         "provider": "travelpayouts",
-        "provider_fresh_window_hours": 48,
         "is_cached": True,
         "is_synthetic": False,
         "raw_payload_sha256": hashlib.sha256(
@@ -205,16 +200,13 @@ def fetch_route_price_from_api(origin: str, destination: str, dep_date: date) ->
         with httpx.Client(timeout=10.0) as client:
             resp = client.get(TRAVELPAYOUTS_PRICES_URL, params=params)
             resp.raise_for_status()
-            payload = resp.json()
-    except Exception as exc:
-        return {
-            "status": "provider_error",
-            "provider": "travelpayouts",
-            "is_synthetic": False,
-            "error": str(exc),
-        }
+            payload = resp.json(parse_float=Decimal)
+    except (httpx.HTTPError, ValueError) as exc:
+        return provider_failure("travelpayouts", exc)
 
-    data = payload.get("data") or []
+    data, failure = travelpayouts_data(payload)
+    if failure is not None:
+        return failure
     if not data:
         return {
             "status": "no_offer",
@@ -231,6 +223,10 @@ def fetch_route_price_from_api(origin: str, destination: str, dep_date: date) ->
             "is_synthetic": False,
             "error": "Mismatched route or missing price in provider response",
         }
+    try:
+        quote["price"] = validate_quote_price(quote["price"])
+    except ValueError:
+        return provider_failure("travelpayouts", status="invalid_payload", reason="Invalid quote price")
     quote["status"] = "ok"
     return quote
 
@@ -270,17 +266,13 @@ def fetch_travelpayouts_month_quotes(
             with httpx.Client(timeout=15.0) as local_client:
                 resp = local_client.get(TRAVELPAYOUTS_PRICES_URL, params=params)
         resp.raise_for_status()
-        payload = resp.json()
-    except Exception as exc:
-        return {
-            "status": "provider_error",
-            "provider": "travelpayouts",
-            "quotes": [],
-            "error": str(exc),
-            "is_synthetic": False,
-        }
+        payload = resp.json(parse_float=Decimal)
+    except (httpx.HTTPError, ValueError) as exc:
+        return provider_failure("travelpayouts", exc)
 
-    data = payload.get("data") or []
+    data, failure = travelpayouts_data(payload)
+    if failure is not None:
+        return failure
     if not data:
         return {
             "status": "no_offer",
@@ -291,6 +283,7 @@ def fetch_travelpayouts_month_quotes(
 
     currency = str(payload.get("currency") or "kzt").upper()
     by_date: dict[date, dict] = {}
+    invalid_prices = 0
     for item in data:
         dep_raw = item.get("departure_at") if isinstance(item, dict) else None
         if not dep_raw:
@@ -304,16 +297,22 @@ def fetch_travelpayouts_month_quotes(
         quote = _travelpayouts_item_to_raw_quote(item, origin, destination, currency)
         if quote is None:
             continue
+        try:
+            quote["price"] = validate_quote_price(quote["price"])
+        except ValueError:
+            invalid_prices += 1
+            continue
         quote["departure_date"] = dep_date
         existing = by_date.get(dep_date)
-        if existing is None or float(quote["price"]) < float(existing["price"]):
+        if existing is None or quote["price"] < existing["price"]:
             by_date[dep_date] = quote
 
     quotes = [by_date[d] for d in sorted(by_date)]
     return {
-        "status": "ok" if quotes else "no_offer",
+        "status": "ok" if quotes else ("invalid_payload" if invalid_prices else "no_offer"),
         "provider": "travelpayouts",
         "quotes": quotes,
+        "invalid_prices": invalid_prices,
         "is_synthetic": False,
     }
 
@@ -338,14 +337,20 @@ def _compute_observation_key(route_id: int, normalized: dict) -> str:
 
 
 def _evaluate_alerts_list(alerts: list[PriceAlert], snapshot: PriceSnapshot) -> int:
-    if not snapshot.is_fresh or not alerts:
+    if (
+        not alerts
+        or snapshot.is_demo
+        or not snapshot.is_fresh
+        or not _source_time_is_fresh(snapshot.source_found_at, utcnow_naive())
+    ):
         return 0
     triggered = 0
+    price = Decimal(str(snapshot.price_kzt))
     for alert in alerts:
-        if float(snapshot.price_kzt) <= float(alert.threshold_kzt):
+        if price <= Decimal(str(alert.threshold_kzt)):
             if (
                 alert.last_notified_price_kzt is None
-                or float(snapshot.price_kzt) < float(alert.last_notified_price_kzt)
+                or price < Decimal(str(alert.last_notified_price_kzt))
             ):
                 alert.last_notified_price_kzt = snapshot.price_kzt
                 alert.last_notified_at = utcnow_naive()
@@ -365,7 +370,7 @@ def _evaluate_alerts_for_snapshot(db: Session, snapshot: PriceSnapshot) -> int:
 
 
 def _is_cached_duplicate(latest: Optional[PriceSnapshot], normalized: dict) -> bool:
-    if latest is None:
+    if latest is None or latest.is_demo:
         return False
     same_offer = (
         round(float(latest.price_kzt), 2) == round(float(normalized["price_kzt"]), 2)
@@ -392,6 +397,8 @@ def _persist_quote_and_check_alerts(
     obs_key = _compute_observation_key(route_id, normalized)
 
     existing = db.query(PriceSnapshot).filter_by(observation_key=obs_key).first()
+    if existing is not None and existing.is_demo:
+        raise ValueError("Observation key conflicts with a demo snapshot")
 
     # For cached responses lacking an explicit source timestamp (e.g. Travelpayouts v3),
     # avoid recording identical unchanged cache hits within the cache freshness window.
@@ -402,6 +409,7 @@ def _persist_quote_and_check_alerts(
                 route_id=route_id,
                 departure_date=target_date,
                 provider=normalized["provider"],
+                is_demo=False,
             )
             .order_by(PriceSnapshot.collected_at.desc())
             .first()
@@ -443,6 +451,8 @@ def _persist_quote_batched(
     slot = (route_id, target_date, normalized["provider"])
 
     existing = by_obs_key.get(obs_key)
+    if existing is not None and existing.is_demo:
+        raise ValueError("Observation key conflicts with a demo snapshot")
     if existing is None and normalized["source_found_at"] is None and normalized["is_cached"]:
         latest = latest_by_slot.get(slot)
         if _is_cached_duplicate(latest, normalized):
@@ -576,7 +586,8 @@ def run_automated_collection(
     for snap in existing_snapshots:
         if snap.observation_key:
             by_obs_key[snap.observation_key] = snap
-        latest_by_slot[(snap.route_id, snap.departure_date, snap.provider)] = snap
+        if not snap.is_demo:
+            latest_by_slot[(snap.route_id, snap.departure_date, snap.provider)] = snap
 
     active_alerts = (
         db.query(PriceAlert)
@@ -622,6 +633,14 @@ def run_automated_collection(
                             client=client,
                         )
                         status = res.get("status")
+                        invalid_prices = res.get("invalid_prices", 0)
+                        error_count += invalid_prices
+                        tp_stats["errors"] += invalid_prices
+                        if status == "invalid_payload":
+                            if not invalid_prices:
+                                error_count += 1
+                                tp_stats["errors"] += 1
+                            continue
                         if status == "provider_error":
                             error_count += 1
                             tp_stats["errors"] += 1
@@ -666,6 +685,7 @@ def run_automated_collection(
                 db.query(PriceSnapshot.id)
                 .filter(
                     PriceSnapshot.provider == "serpapi_google_flights",
+                    PriceSnapshot.is_demo.is_(False),
                     PriceSnapshot.collected_at >= day_start_utc,
                 )
                 .first()
@@ -706,6 +726,14 @@ def run_automated_collection(
                                 client=client,
                             )
                             status = res.get("status")
+                            invalid_prices = res.get("invalid_prices", 0)
+                            error_count += invalid_prices
+                            serp_stats["errors"] += invalid_prices
+                            if status == "invalid_payload":
+                                if not invalid_prices:
+                                    error_count += 1
+                                    serp_stats["errors"] += 1
+                                continue
                             if status == "provider_error":
                                 error_count += 1
                                 serp_stats["errors"] += 1

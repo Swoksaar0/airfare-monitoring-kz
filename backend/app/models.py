@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 from sqlalchemy import (
     Boolean,
+    CheckConstraint,
     Column,
     Date,
     DateTime,
@@ -64,7 +65,7 @@ class PriceSnapshot(Base):
     id = Column(Integer, primary_key=True, index=True)
     route_id = Column(Integer, ForeignKey("routes.id", ondelete="CASCADE"), nullable=False, index=True)
     departure_date = Column(Date, nullable=False, index=True)
-    price_kzt = Column(Numeric(12, 2, asdecimal=False), nullable=False)
+    price_kzt = Column(Numeric(12, 2, asdecimal=True), nullable=False)
     currency = Column(String(3), default="KZT", nullable=False)
     airline_code = Column(String(10), nullable=True)
     flight_number = Column(String(20), nullable=True)
@@ -76,7 +77,7 @@ class PriceSnapshot(Base):
     collected_at = Column(DateTime, default=utcnow_naive, nullable=False, index=True)
     last_seen_at = Column(DateTime, default=utcnow_naive, nullable=False)
     seen_count = Column(Integer, default=1, nullable=False)
-    is_fresh = Column(Boolean, default=True, nullable=False)
+    is_fresh = Column(Boolean, default=False, server_default="false", nullable=False)
     is_cached = Column(Boolean, default=True, nullable=False)
     is_demo = Column(Boolean, default=False, nullable=False)
     days_before_departure = Column(Integer, nullable=False)
@@ -88,6 +89,17 @@ class PriceSnapshot(Base):
     route = relationship("Route", back_populates="snapshots")
     collection_run = relationship("CollectionRun", back_populates="snapshots")
 
+    __table_args__ = (
+        CheckConstraint(
+            "price_kzt BETWEEN 0.01 AND 10000000.00",
+            name="ck_snapshot_price_kzt",
+        ),
+        CheckConstraint(
+            "currency = 'KZT'",
+            name="ck_snapshot_currency",
+        ),
+    )
+
 
 class PriceAlert(Base):
     __tablename__ = "price_alerts"
@@ -96,10 +108,22 @@ class PriceAlert(Base):
     device_token = Column(String(255), nullable=False, index=True)
     route_id = Column(Integer, ForeignKey("routes.id", ondelete="CASCADE"), nullable=False)
     departure_date = Column(Date, nullable=False)
-    threshold_kzt = Column(Numeric(12, 2, asdecimal=False), nullable=False)
+    threshold_kzt = Column(Numeric(12, 2, asdecimal=True), nullable=False)
     is_active = Column(Boolean, default=True)
 
-    last_notified_price_kzt = Column(Numeric(12, 2, asdecimal=False), nullable=True)
+    last_notified_price_kzt = Column(Numeric(12, 2, asdecimal=True), nullable=True)
     last_notified_at = Column(DateTime, nullable=True)
 
     route = relationship("Route", back_populates="alerts")
+
+    __table_args__ = (
+        CheckConstraint(
+            "threshold_kzt BETWEEN 0.01 AND 9999999999.99",
+            name="ck_alert_threshold_kzt",
+        ),
+        CheckConstraint(
+            "last_notified_price_kzt IS NULL OR "
+            "last_notified_price_kzt BETWEEN 0.01 AND 10000000.00",
+            name="ck_alert_last_price_kzt",
+        ),
+    )

@@ -1,8 +1,9 @@
 from datetime import date
 import statistics
 from sqlalchemy.orm import Session
-from app.models import Route, PriceSnapshot
+from app.models import Route, PriceSnapshot, utcnow_naive
 from app.schemas import RouteAnalyticsOut
+from app.services.collector import _source_time_is_fresh
 
 
 def _calculate_linear_prediction(x_vals: list[float], y_vals: list[float], target_x: float) -> float:
@@ -21,12 +22,30 @@ def _calculate_linear_prediction(x_vals: list[float], y_vals: list[float], targe
 
 def evaluate_route_price(db: Session, route_id: int, dep_date: date) -> RouteAnalyticsOut:
     route = db.query(Route).filter_by(id=route_id).first()
-    snapshots = (
+    observations = (
         db.query(PriceSnapshot)
-        .filter_by(route_id=route_id, departure_date=dep_date, is_fresh=True)
-        .order_by(PriceSnapshot.collected_at.asc())
+        .filter_by(route_id=route_id, departure_date=dep_date, is_demo=False)
+        .order_by(PriceSnapshot.collected_at.asc(), PriceSnapshot.id.asc())
         .all()
     )
+
+    now = utcnow_naive()
+    snapshots = [
+        s for s in observations
+        if s.is_fresh and _source_time_is_fresh(s.source_found_at, now)
+    ]
+    observed = {}
+    if observations:
+        latest = observations[-1]
+        prior = [float(s.price_kzt) for s in observations[:-1]]
+        observed = {
+            "latest_observed_price_kzt": round(float(latest.price_kzt), 2),
+            "latest_observed_at": latest.collected_at,
+            "latest_observed_provider": latest.provider,
+            "latest_observed_is_fresh": latest.is_fresh and _source_time_is_fresh(latest.source_found_at, now),
+            "observed_historical_median_kzt": round(float(statistics.median(prior)), 2) if prior else None,
+            "observed_total_observations": len(observations),
+        }
 
     if not snapshots:
         return RouteAnalyticsOut(
@@ -39,6 +58,7 @@ def evaluate_route_price(db: Session, route_id: int, dep_date: date) -> RouteAna
             expected_price_linear_kzt=None,
             price_assessment="INSUFFICIENT_DATA",
             total_observations=0,
+            **observed,
         )
 
     prices = [float(s.price_kzt) for s in snapshots]
@@ -56,6 +76,7 @@ def evaluate_route_price(db: Session, route_id: int, dep_date: date) -> RouteAna
             expected_price_linear_kzt=None,
             price_assessment="INSUFFICIENT_DATA",
             total_observations=1,
+            **observed,
         )
 
     # Compare the latest observation strictly against prior observations only.
@@ -84,4 +105,5 @@ def evaluate_route_price(db: Session, route_id: int, dep_date: date) -> RouteAna
         expected_price_linear_kzt=round(expected_linear, 2),
         price_assessment=assessment,
         total_observations=len(snapshots),
+        **observed,
     )
