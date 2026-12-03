@@ -1,12 +1,15 @@
 # First pre-defense documentation
 
+> **December update:** the October checkpoint is preserved; see the [updated verification plan](VERIFICATION_PLAN.md#2-december-2026-verification-and-evaluation-addendum), [repair evidence](VERIFICATION_RESULTS.md#2-december-2026-backend-repair-evidence) and [risk update](PROJECT_PLAN.md#2-december-2026-risk-and-milestone-update).
+
 Prepared on 23 October 2026 for the 24 October checkpoint. All documents are drafts for review by both students and the supervisor. A document being present does not mean that its acceptance criteria or review have been completed.
 
 | Material | File | Related issue |
 | --- | --- | --- |
 | Critical literature review: 14 sources, 10 scholarly publications | [LITERATURE_REVIEW.md](LITERATURE_REVIEW.md) | [#7](https://github.com/Swoksaar0/airfare-monitoring-kz/issues/7), [#13](https://github.com/Swoksaar0/airfare-monitoring-kz/issues/13) |
+| December backend/data literature addendum | [LITERATURE_BACKEND_REVIEW.md](LITERATURE_BACKEND_REVIEW.md) | [#13](https://github.com/Swoksaar0/airfare-monitoring-kz/issues/13) |
 | Existing services: 3 systems × 8 criteria | [EXISTING_SYSTEMS.md](EXISTING_SYSTEMS.md) | [#3](https://github.com/Swoksaar0/airfare-monitoring-kz/issues/3) |
-| Technology choices: 3 decisions × 3 candidates | [TECHNOLOGY_COMPARISON.md](TECHNOLOGY_COMPARISON.md) | [#11](https://github.com/Swoksaar0/airfare-monitoring-kz/issues/11) |
+| Technology choices: October comparison and December update (six decisions; hosting, scheduling and planned ML included) | [TECHNOLOGY_COMPARISON.md](TECHNOLOGY_COMPARISON.md#2-december-2026--technology-decision-update) | [#11](https://github.com/Swoksaar0/airfare-monitoring-kz/issues/11) |
 | Proposal and scope | [PROJECT_PROPOSAL.md](PROJECT_PROPOSAL.md) | [#1](https://github.com/Swoksaar0/airfare-monitoring-kz/issues/1) |
 | Functional/non-functional requirements | [REQUIREMENTS.md](REQUIREMENTS.md) | [#4](https://github.com/Swoksaar0/airfare-monitoring-kz/issues/4) |
 | Architecture with current components, ERD and target data flow | [ARCHITECTURE.md](ARCHITECTURE.md) | [#5](https://github.com/Swoksaar0/airfare-monitoring-kz/issues/5), [#12](https://github.com/Swoksaar0/airfare-monitoring-kz/issues/12) |
@@ -36,3 +39,5 @@ The review contains attributed literature findings and proposed project inferenc
 
 
 Verification updated on 24 October: Flutter has 17 passing checks; backend diagnostics record 6 PASS and 10 FAIL. See the linked results for limits and open defects #20–#22.
+
+The December material documents open backend candidate PRs #24–#26, not a merged release. Existing documentation and Flutter draft review gates remain.
