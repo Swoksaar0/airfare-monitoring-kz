@@ -1,0 +1,217 @@
+{
+  "executed_at": "2026-12-02T17:23:12.563358+00:00",
+  "source_commit": "a728abe52e593896d0762e9eaf4de8deac508388",
+  "python": "3.14.9",
+  "platform": "Windows-11-10.0.26200-SP0",
+  "dependencies": {
+    "fastapi": "0.165.0",
+    "sqlalchemy": "2.1.9",
+    "httpx": "0.28.1",
+    "pydantic": "2.14.4",
+    "pydantic-settings": "2.16.3"
+  },
+  "environment": "Disposable SQLite with foreign keys; in-process ASGI; mocked provider HTTP",
+  "source_sha256": {
+    "app\\__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "app\\cli.py": "ba174a2540a470b75c73fbd1239f690104df1e1ec3cb866626ce7b8fa97ec777",
+    "app\\config.py": "bb51c66199a32b84d7d2e129b5a7c7024dbc1cd88249ed4bd8f93c7d7f32a7dc",
+    "app\\database.py": "b4e10208cc8e0d9ee3b87c65d530d5fc2df45e7942aec42d8386401a534dbcaf",
+    "app\\main.py": "ad7ae2173e8ce073e31695e2a2f53f09dbd990d10003f1528ffe3ce375165f8c",
+    "app\\models.py": "c080c6d35cdf1baffab599172a24aa4bf35f521091b2a14327f9152e946a7517",
+    "app\\money.py": "aae9d13d7ae186b40325a6c5a8231e30a1eca0a970afb4aa66768a558dd91096",
+    "app\\schemas.py": "c5d170b5365af92423528d35e1246be06f4350af406a4544fcad30a4bf6e22ef",
+    "app\\services\\__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "app\\services\\analytics.py": "2e4b1062f8f1fb28b155b8f8358fc18fa8bb93158c00dbff48b5c4b344b2c9de",
+    "app\\services\\collector.py": "f6859e2070ac374bcd266bca6e346aad1afdfe84844ccd7be487b3275dbd2a59",
+    "app\\services\\observations.py": "abd73a3e2cedf71a5936a4233618d2436de59f3c0fa66090974cb39433da5e7f",
+    "app\\services\\providers\\__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "app\\services\\providers\\responses.py": "00de7a74f82f659e2c587ca61bd53bce2441e68ecf863ce6cbe520e2210f9c17",
+    "app\\services\\providers\\serpapi_flights.py": "77bfbff23895fcfabf16062fc9284cbcf19b89d57eb678a1cc1a5a62b71fdeb6",
+    "app\\services\\schedule_plan.py": "82c7d11b9e1527834412f7eb7777483083cd241553715b2042c94e68117cf17d",
+    "tests\\__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "tests\\check_issue21_postgres.py": "2823f18b5f907ef9c1aebbc3731148905bc26ba2719c740824141e14cc1a6f9f",
+    "tests\\check_issue22_postgres.py": "d9e5a792a3560059ca04c7c1e9debb1a0266c79833e57f1d95f5de234f0196c4",
+    "tests\\test_alert_money.py": "b703394e9959ba151b749405b06b1101f8842cf322817d467bf049d57713c159",
+    "tests\\test_collector_and_api.py": "c18cf22efb3ad82660d1e04cc3c0feb5f7b904a7535bbeb85f4f38e06bb36200"
+  },
+  "provider_requests": 0,
+  "network_connection_attempts_blocked": 0,
+  "checks": [
+    {
+      "id": "VT-01",
+      "name": "Unique idempotent route seed",
+      "status": "PASS",
+      "expected": "12 unique directional routes; second seed adds zero",
+      "actual": {
+        "routes": 12,
+        "added_on_second_seed": 0
+      }
+    },
+    {
+      "id": "VT-13a",
+      "name": "Health endpoint",
+      "status": "PASS",
+      "expected": "HTTP 200",
+      "actual": 200
+    },
+    {
+      "id": "VT-07a",
+      "name": "Empty analytics",
+      "status": "PASS",
+      "expected": "INSUFFICIENT_DATA",
+      "actual": "INSUFFICIENT_DATA"
+    },
+    {
+      "id": "VT-02a",
+      "name": "Collection horizon validation",
+      "status": "PASS",
+      "expected": "HTTP 422 for -1, 0, 61",
+      "actual": [
+        422,
+        422,
+        422
+      ]
+    },
+    {
+      "id": "VT-03",
+      "name": "Missing and failed provider responses",
+      "status": "PASS",
+      "expected": "No market quote for missing token, empty response, timeout or HTTP error",
+      "actual": {
+        "missing_token": {
+          "price_returned": false,
+          "synthetic_label": false
+        },
+        "empty": {
+          "price_returned": false,
+          "synthetic_label": false
+        },
+        "timeout": {
+          "price_returned": false,
+          "synthetic_label": false
+        },
+        "http_error": {
+          "price_returned": false,
+          "synthetic_label": false
+        }
+      }
+    },
+    {
+      "id": "VT-05a",
+      "name": "Departure is not source observation time",
+      "status": "PASS",
+      "expected": "Unknown source observation time remains unknown",
+      "actual": {
+        "found_at_equals_departure": false
+      }
+    },
+    {
+      "id": "VT-05b",
+      "name": "Equivalent UTC and offset timestamps",
+      "status": "PASS",
+      "expected": "Equal instants and both stale at age 50 h with 48 h limit",
+      "actual": {
+        "utc": "2026-11-30 15:22:13.692884",
+        "offset": "2026-11-30 15:22:13.692884",
+        "offset_is_fresh": false,
+        "limit_hours": 48
+      }
+    },
+    {
+      "id": "VT-05c",
+      "name": "Unknown and future source metadata",
+      "status": "PASS",
+      "expected": "Unknown time retained; future source time invalid",
+      "actual": {
+        "unknown_time_invented": false,
+        "unknown_airline": null,
+        "future_is_fresh": false
+      }
+    },
+    {
+      "id": "VT-11",
+      "name": "Operator authorization",
+      "status": "PASS",
+      "expected": "401/403 before collection",
+      "actual": {
+        "status": 401,
+        "snapshots_saved": null
+      }
+    },
+    {
+      "id": "VT-08",
+      "name": "Alert input validation",
+      "status": "PASS",
+      "expected": "Valid accepted; negative/past rejected; missing route is client error",
+      "actual": {
+        "valid": 200,
+        "negative": 422,
+        "missing_route": 404,
+        "past_date": 422
+      }
+    },
+    {
+      "id": "VT-06",
+      "name": "Replayed source observation",
+      "status": "PASS",
+      "expected": "1 independent quote after replay",
+      "actual": {
+        "stored_rows": 1
+      }
+    },
+    {
+      "id": "VT-09a",
+      "name": "Repeated threshold state update suppression",
+      "status": "PASS",
+      "expected": "First run 1 state update, replay 0; delivery is not tested",
+      "actual": {
+        "first": 1,
+        "replay": 0
+      }
+    },
+    {
+      "id": "VT-04",
+      "name": "History departure-date isolation",
+      "status": "PASS",
+      "expected": "Only requested departure date",
+      "actual": [
+        "2026-12-09"
+      ]
+    },
+    {
+      "id": "VT-07b",
+      "name": "Prior median excludes current",
+      "status": "PASS",
+      "expected": "Prior median 10000 for [10000, current 20000]",
+      "actual": 10000.0
+    },
+    {
+      "id": "VT-12a",
+      "name": "Reject invalid quote money",
+      "status": "PASS",
+      "expected": "Negative, NaN and infinity rejected before persistence",
+      "actual": {
+        "accepted": []
+      }
+    },
+    {
+      "id": "VT-14-local",
+      "name": "Local history latency characterization",
+      "status": "PASS",
+      "expected": "Provisional p95 <=2000 ms; SQLite/ASGI only, not production acceptance",
+      "actual": {
+        "samples": 30,
+        "warmup": 3,
+        "rows": 1000,
+        "concurrent_clients": 1,
+        "p95_ms": 95.49,
+        "median_ms": 55.89
+      }
+    }
+  ],
+  "syntax_files_passed": 21,
+  "summary": {
+    "PASS": 16,
+    "FAIL": 0
+  }
+}
