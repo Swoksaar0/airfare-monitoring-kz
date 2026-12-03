@@ -1,9 +1,11 @@
 from datetime import date
 from decimal import Decimal
 import statistics
+import math
 from sqlalchemy.orm import Session
 from app.models import Route, PriceSnapshot, utcnow_naive
 from app.schemas import RouteAnalyticsOut
+from app.money import MAX_QUOTE_KZT, KZT_MINOR_UNIT
 from app.services.collector import _source_time_is_fresh
 from app.services.observations import group_observations, is_current_observation
 
@@ -19,7 +21,10 @@ def _calculate_linear_prediction(x_vals: list[float], y_vals: list[float], targe
         return y_mean
     slope = sum((x - x_mean) * (y - y_mean) for x, y in zip(x_vals, y_vals)) / denominator
     intercept = y_mean - slope * x_mean
-    return slope * target_x + intercept
+    estimate = slope * target_x + intercept
+    if not math.isfinite(estimate) or not float(KZT_MINOR_UNIT) <= estimate <= float(MAX_QUOTE_KZT):
+        return statistics.median(y_vals)
+    return estimate
 
 
 def evaluate_route_price(db: Session, route_id: int, dep_date: date) -> RouteAnalyticsOut:

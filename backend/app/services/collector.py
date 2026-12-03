@@ -10,7 +10,9 @@ from sqlalchemy.orm import Session
 from app.config import settings
 from app.models import CollectionRun, PriceAlert, PriceSnapshot, Route, utcnow_naive
 from app.money import validate_quote_price
-from app.services.providers.responses import provider_failure, travelpayouts_data
+from app.services.providers.responses import (
+    departure_calendar_date, provider_failure, travelpayouts_data, validate_transfers,
+)
 from app.services.providers.serpapi_flights import fetch_serpapi_google_flights_quotes
 from app.services.schedule_plan import (
     ANCHOR_ROUTE_PAIRS,
@@ -127,13 +129,18 @@ def normalize_and_validate_quote(raw_item: dict, target_date: date) -> dict:
     is_fresh = _source_time_is_fresh(source_found_at, now)
 
     flight_dep_raw = raw_item.get("flight_departure_at")
-    flight_departure_at: Optional[datetime] = (
-        _parse_utc_naive(str(flight_dep_raw)) if flight_dep_raw not in (None, "") else None
-    )
+    flight_departure_at: Optional[datetime] = None
+    if flight_dep_raw not in (None, ""):
+        if departure_calendar_date(flight_dep_raw) != target_date:
+            raise ValueError("Departure date does not match target")
+        try:
+            flight_departure_at = _parse_utc_naive(flight_dep_raw)
+        except (ValueError, OverflowError) as exc:
+            raise ValueError("Invalid departure timestamp") from exc
 
-    transfers = int(raw_item.get("transfers") or 0)
-    if transfers < 0:
-        raise ValueError(f"Invalid negative transfers: {transfers}")
+    if "departure_date" in raw_item and raw_item["departure_date"] != target_date:
+        raise ValueError("Quote date does not match target")
+    transfers = validate_transfers(raw_item.get("transfers", 0))
 
     days_before = max((target_date - now.date()).days, 0)
 
@@ -234,9 +241,14 @@ def fetch_route_price_from_api(origin: str, destination: str, dep_date: date) ->
             "error": "Mismatched route or missing price in provider response",
         }
     try:
+        if departure_calendar_date(quote["flight_departure_at"]) != dep_date:
+            raise ValueError("Mismatched departure date")
         quote["price"] = validate_quote_price(quote["price"])
+        normalized = normalize_and_validate_quote(quote, dep_date)
+        if settings.TRAVELPAYOUTS_DIRECT_ONLY and normalized["transfers"] != 0:
+            raise ValueError("Non-direct offer")
     except ValueError:
-        return provider_failure("travelpayouts", status="invalid_payload", reason="Invalid quote price")
+        return provider_failure("travelpayouts", status="invalid_payload", reason="Invalid quote context or price")
     quote["status"] = "ok"
     return quote
 
@@ -294,23 +306,33 @@ def fetch_travelpayouts_month_quotes(
     currency = str(payload.get("currency") or "kzt").upper()
     by_date: dict[date, dict] = {}
     invalid_prices = 0
+    invalid_quotes = 0
     for item in data:
         dep_raw = item.get("departure_at") if isinstance(item, dict) else None
-        if not dep_raw:
-            continue
         try:
-            dep_date = date.fromisoformat(str(dep_raw)[:10])
+            dep_date = departure_calendar_date(dep_raw)
+            if dep_date.strftime("%Y-%m") != month_yyyy_mm:
+                raise ValueError("Departure month does not match request")
         except ValueError:
+            invalid_quotes += 1
             continue
         if dep_date <= ref_today or dep_date > ref_today + timedelta(days=65):
             continue
         quote = _travelpayouts_item_to_raw_quote(item, origin, destination, currency)
         if quote is None:
+            invalid_quotes += 1
             continue
         try:
             quote["price"] = validate_quote_price(quote["price"])
         except ValueError:
             invalid_prices += 1
+            continue
+        try:
+            normalized = normalize_and_validate_quote(quote, dep_date)
+            if settings.TRAVELPAYOUTS_DIRECT_ONLY and normalized["transfers"] != 0:
+                raise ValueError("Non-direct offer")
+        except ValueError:
+            invalid_quotes += 1
             continue
         quote["departure_date"] = dep_date
         existing = by_date.get(dep_date)
@@ -319,10 +341,11 @@ def fetch_travelpayouts_month_quotes(
 
     quotes = [by_date[d] for d in sorted(by_date)]
     return {
-        "status": "ok" if quotes else ("invalid_payload" if invalid_prices else "no_offer"),
+        "status": "ok" if quotes else ("invalid_payload" if invalid_prices or invalid_quotes else "no_offer"),
         "provider": "travelpayouts",
         "quotes": quotes,
         "invalid_prices": invalid_prices,
+        "invalid_quotes": invalid_quotes,
         "is_synthetic": False,
     }
 
@@ -725,11 +748,11 @@ def run_automated_collection(
                             client=client,
                         )
                         status = res.get("status")
-                        invalid_prices = res.get("invalid_prices", 0)
-                        error_count += invalid_prices
-                        tp_stats["errors"] += invalid_prices
+                        invalid_quotes = res.get("invalid_prices", 0) + res.get("invalid_quotes", 0)
+                        error_count += invalid_quotes
+                        tp_stats["errors"] += invalid_quotes
                         if status == "invalid_payload":
-                            if not invalid_prices:
+                            if not invalid_quotes:
                                 error_count += 1
                                 tp_stats["errors"] += 1
                             continue
@@ -768,7 +791,7 @@ def run_automated_collection(
                         break
             tier_details["travelpayouts"] = tp_stats
 
-        # Tier 2: SerpApi Google Flights live non-cached benchmark on anchor routes & nearest cohorts.
+        # Tier 2: SerpApi Google Flights benchmark (cache permitted) on anchor routes & nearest cohorts.
         # Skip repeat attempts after a recorded SerpApi run on the same UTC day.
         if mode in ("hybrid", "serpapi") and settings.SERPAPI_KEY:
             if not force_serpapi and _serpapi_attempted_today(db, utcnow_naive().date()):
@@ -806,11 +829,11 @@ def run_automated_collection(
                                 client=client,
                             )
                             status = res.get("status")
-                            invalid_prices = res.get("invalid_prices", 0)
-                            error_count += invalid_prices
-                            serp_stats["errors"] += invalid_prices
+                            invalid_quotes = res.get("invalid_prices", 0) + res.get("invalid_quotes", 0)
+                            error_count += invalid_quotes
+                            serp_stats["errors"] += invalid_quotes
                             if status == "invalid_payload":
-                                if not invalid_prices:
+                                if not invalid_quotes:
                                     error_count += 1
                                     serp_stats["errors"] += 1
                                 continue

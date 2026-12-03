@@ -18,6 +18,12 @@ The v2 observation key is a SHA-256 hash of a versioned JSON array containing ro
 
 A different price, offer context or known source instant has a distinct key. The provider's raw payload hash is provenance metadata, not an observation identity. The same context is not proof of identical fare conditions (for example, baggage and fare class may not be supplied). Cross-provider prices are kept distinct. An unchanged cached offer without a source timestamp cannot establish that a new independent source observation took place.
 
+## Provider context checks
+
+Travelpayouts single-date and SerpApi replies must match the requested departure calendar date; Travelpayouts monthly quotes must fall in the requested month and collection horizon. Compare the calendar date as provided before converting offset-aware timestamps to UTC. Malformed or missing departure dates and invalid explicit transfer counts are rejected before selecting the cheapest candidate. Missing transfer fields retain the existing zero default; an explicit count must be a nonnegative integer within the database integer range. Invalid candidates contribute to error counts without discarding valid candidates in a batch.
+
+SerpApi cache use remains enabled. Its `search_metadata.created_at` with an explicit offset or UTC suffix is the original search-time proxy, not proof of airline inventory freshness. `is_cached=true` conservatively indicates that cache use is possible. Missing or invalid search time remains null and cannot establish freshness; repeated observations use the existing cache-episode rule. No extra requests or `no_cache` override are introduced. See [SerpApi Google Flights API](https://serpapi.com/google-flights-api). Earlier stored SerpApi timestamps and keys are not retroactively repaired by this change.
+
 ## Legacy records and concurrency
 
 The collector matches legacy rows using their comparable context without requiring a v2 key. PostgreSQL collection runs use a transaction-scoped advisory lock; this serializes cooperating collection writers and does not protect unrelated direct SQL writers. Existing keys and rows are retained. A replay updates the matching observation's `last_seen_at` and `seen_count`, rather than its original collection timestamp.
@@ -29,6 +35,8 @@ History and analytics group rows using the same identity and cache episode rule 
 An observation is historically verified if its source timestamp is not later than collection and is within the configured freshness window at collection. A current confirmed price additionally requires the stored freshness flag and a source timestamp within the freshness window now. The current candidate is the latest qualifying representative by collection time and ID. The window defaults to 48 hours (`CACHE_FRESHNESS_HOURS`).
 
 The historical median excludes the current candidate and any later representatives, includes earlier verified observations even after they expire, and does not weight by `seen_count`. With no verified current price, or no prior verified observation, the assessment is `INSUFFICIENT_DATA`. The verified `total_observations` counts the current candidate and its eligible priors, or zero when no current candidate exists. The linear estimate uses prior observations only; with one prior observation or a constant predictor it falls back to that price or the prior mean, respectively. Assessment thresholds are at or below 92% of the median (`LOW`) and at or above 108% (`HIGH`); other comparisons are `TYPICAL`.
+
+An out-of-range or non-finite linear estimate falls back to the median of the prior observations (valid quote range 0.01–10,000,000 KZT). This is a defensive descriptive estimate, not a validated forecast.
 
 The separate `latest_observed_*`, `observed_historical_median_kzt` and `observed_total_observations` fields include unverified grouped observations. They describe observed offers, not verified current market prices. The latest observed price is selected by original collection order, not by replay time.
 

@@ -45,7 +45,7 @@ in those steps rolls back the transaction. Failed collection transactions roll
 back pending observations, run records and alert state; previous committed data
 remains readable. A lost response after a successful commit is not a rollback.
 CLI collection/status errors return a generic error with a nonzero exit code;
-daemon iteration failures are reported without raw exception text. SQLAlchemy
+a committed collection with status `failed` also returns exit code 1. `completed`, `partial` and explicit skip outcomes retain exit code 0; inspect their status and error counters. The scheduled workflow preserves a generated summary even when the CLI fails. Daemon iteration failures are reported without raw exception text. SQLAlchemy
 parameter rendering is disabled and HTTPX/HTTPCore request-level INFO/DEBUG logs
 are suppressed by default. Do not enable raw request/response or SQL logging in
 production. These measures do not replace deployment-level log/access controls

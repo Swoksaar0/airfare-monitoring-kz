@@ -1,3 +1,4 @@
+from datetime import date, datetime
 from typing import Optional
 
 import httpx
@@ -36,3 +37,22 @@ def travelpayouts_data(payload: object) -> tuple[Optional[list], Optional[dict]]
     if not isinstance(data, list):
         return None, provider_failure(provider, status="invalid_payload", reason="Expected data list")
     return data, None
+
+
+def departure_calendar_date(value: object) -> date:
+    if not isinstance(value, str) or len(value) < 10:
+        raise ValueError("Missing or invalid departure date")
+    day = date.fromisoformat(value[:10])
+    if day.isoformat() != value[:10]:
+        raise ValueError("Invalid departure date format")
+    if len(value) != 10:
+        if value[10] not in ("T", " "):
+            raise ValueError("Invalid departure timestamp")
+        datetime.fromisoformat(value)
+    return day
+
+
+def validate_transfers(value: object) -> int:
+    if type(value) is not int or not 0 <= value <= 2147483647:
+        raise ValueError("Invalid transfers count")
+    return value
