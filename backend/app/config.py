@@ -1,3 +1,4 @@
+import logging
 from pathlib import Path
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -66,5 +67,8 @@ class Settings(BaseSettings):
     def _clean_api_key(cls, value: object) -> object:
         return _strip_surrounding_quotes(value)
 
+
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 settings = Settings()

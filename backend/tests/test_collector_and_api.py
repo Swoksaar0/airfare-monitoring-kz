@@ -4,6 +4,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import io
 import json
+import logging
 import os
 from pathlib import Path
 import shutil
@@ -22,7 +23,8 @@ os.environ["TRAVELPAYOUTS_TOKEN"] = ""
 os.environ["SERPAPI_KEY"] = ""
 
 from fastapi.testclient import TestClient  # noqa: E402
-from sqlalchemy import event  # noqa: E402
+from sqlalchemy import event, update  # noqa: E402
+from sqlalchemy.orm import Session  # noqa: E402
 
 from app.config import settings  # noqa: E402
 from app.database import Base, SessionLocal, engine  # noqa: E402
@@ -726,6 +728,65 @@ class SerpApiAdapterTests(unittest.TestCase):
             self.assertFalse(live_rows[0].is_cached)
             self.assertIsNotNone(live_rows[0].source_found_at)
 
+    def test_serpapi_daily_guard_counts_empty_and_failed_attempts(self):
+        for status_code, expected in ((200, "completed"), (503, "failed")):
+            with self.subTest(status_code=status_code):
+                _reset_database()
+                with patch.object(settings, "SERPAPI_KEY", "offline-serp"), patch.object(
+                    settings, "SERPAPI_MAX_REQUESTS_PER_RUN", 2
+                ), patch.object(settings, "TRAVELPAYOUTS_TOKEN", ""), patch.object(
+                    settings, "MAX_REQUESTS_PER_RUN", 80
+                ), patch("app.services.collector.httpx.Client") as factory:
+                    get = factory.return_value.__enter__.return_value.get
+                    get.side_effect = lambda url, params=None: httpx.Response(
+                        status_code, json={"search_metadata": {"status": "Success"}},
+                        request=httpx.Request("GET", url),
+                    )
+                    with SessionLocal() as db:
+                        first = run_automated_collection(db, mode="hybrid", trigger_mode="test")
+                        self.assertEqual(first["status"], expected)
+                        self.assertEqual(first["requests_made"], 2)
+                        self.assertEqual(db.query(PriceSnapshot).count(), 0)
+                    with SessionLocal() as db:
+                        second = run_automated_collection(db, mode="serpapi", trigger_mode="test")
+                        self.assertEqual(second["requests_made"], 0)
+                        self.assertEqual(second["tiers"]["serpapi_google_flights"]["skipped_reason"],
+                                         "already_collected_today")
+                        self.assertEqual(get.call_count, 2)
+                        prior_day = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=1)
+                        db.query(CollectionRun).update({CollectionRun.started_at: prior_day,
+                                                       CollectionRun.finished_at: prior_day})
+                        db.commit()
+                    with SessionLocal() as db:
+                        third = run_automated_collection(db, mode="serpapi", trigger_mode="test")
+                        self.assertEqual(third["requests_made"], 2)
+                        fourth = run_automated_collection(db, mode="hybrid", trigger_mode="test")
+                        self.assertEqual(fourth["requests_made"], 0)
+                        self.assertEqual(get.call_count, 4)
+
+    def test_serpapi_guard_does_not_count_travelpayouts_or_zero_request_runs(self):
+        with SessionLocal() as db, patch.object(settings, "SERPAPI_KEY", "offline-serp"), patch.object(
+            settings, "TRAVELPAYOUTS_TOKEN", "offline-tp"
+        ), patch.object(settings, "SERPAPI_MAX_REQUESTS_PER_RUN", 2), patch.object(
+            settings, "MAX_REQUESTS_PER_RUN", 1
+        ), patch("app.services.collector.httpx.Client") as factory:
+            get = factory.return_value.__enter__.return_value.get
+            get.side_effect = lambda url, params=None: httpx.Response(
+                200, json=({"search_metadata": {"status": "Success"}} if "serpapi.com" in url
+                           else {"success": True, "data": []}), request=httpx.Request("GET", url),
+            )
+            first = run_automated_collection(db, mode="hybrid", trigger_mode="test")
+            self.assertEqual(first["tiers"]["serpapi_google_flights"]["requests"], 0)
+            with patch.object(settings, "MAX_REQUESTS_PER_RUN", 0):
+                zero = run_automated_collection(db, mode="serpapi", trigger_mode="test")
+                self.assertEqual(zero["requests_made"], 0)
+            second = run_automated_collection(db, mode="serpapi", trigger_mode="test")
+            self.assertEqual(second["requests_made"], 1)
+            third = run_automated_collection(db, mode="hybrid", trigger_mode="test")
+            self.assertEqual(third["tiers"]["travelpayouts"]["requests"], 1)
+            self.assertEqual(third["tiers"]["serpapi_google_flights"]["requests"], 0)
+            self.assertEqual(get.call_count, 3)
+
     def test_serpapi_daily_guard_skips_second_same_day_run_unless_forced(self):
         target = datetime.now(timezone.utc).date() + timedelta(days=7)
         mock_payload = {
@@ -1036,6 +1097,227 @@ class ApiEndpointTests(unittest.TestCase):
     def setUp(self):
         _reset_database()
 
+    def test_collection_rejects_unauthorized_requests_before_dispatch(self):
+        cases = (
+            ("test-operator-secret", {}),
+            ("test-operator-secret", {"X-Collect-Token": "wrong-token"}),
+            ("test-operator-secret", {"Authorization": "Basic wrong-token"}),
+            ("test-operator-secret", {"Authorization": "Bearer "}),
+            ("test-operator-secret", [(b"x-collect-token", b"\xe9")]),
+            ("test-operator-secret", [(b"authorization", b"Bearer \xe9")]),
+            ("", {"X-Collect-Token": "test-operator-secret"}),
+        )
+        with TestClient(app) as client, patch(
+            "app.main.collect_prices_for_active_routes"
+        ) as single, patch("app.main.run_automated_collection") as automated:
+            for mode in ("single", "hybrid", "travelpayouts", "serpapi"):
+                for key, headers in cases:
+                    with self.subTest(mode=mode, headers=headers), patch.object(
+                        settings, "COLLECT_API_KEY", key
+                    ):
+                        response = client.post(
+                            "/api/v1/collect", params={"mode": mode}, headers=headers
+                        )
+                        self.assertEqual(response.status_code, 401)
+                        self.assertEqual(response.json(), {"detail": "Operator authorization required"})
+            single.assert_not_called()
+            automated.assert_not_called()
+        with SessionLocal() as db:
+            self.assertEqual(db.query(PriceSnapshot).count(), 0)
+            self.assertEqual(db.query(CollectionRun).count(), 0)
+
+    def test_collection_accepts_both_operator_header_formats(self):
+        with TestClient(app) as client, patch.object(
+            settings, "COLLECT_API_KEY", "test-operator-secret"
+        ), patch("app.main.collect_prices_for_active_routes", return_value={"status": "completed"}) as single, patch(
+            "app.main.run_automated_collection", return_value={"status": "completed"}
+        ) as automated:
+            for headers in (
+                {"X-Collect-Token": "test-operator-secret"},
+                {"Authorization": "bEaReR test-operator-secret"},
+            ):
+                for mode in ("single", "hybrid", "travelpayouts", "serpapi"):
+                    with self.subTest(mode=mode, headers=headers):
+                        response = client.post("/api/v1/collect", params={"mode": mode}, headers=headers)
+                        self.assertEqual(response.status_code, 200)
+            self.assertEqual(single.call_count, 2)
+            self.assertEqual(automated.call_count, 6)
+
+    def test_authorized_collection_enforces_http_request_budgets(self):
+        cases = (
+            ("single", 2, 8, 2, 0),
+            ("travelpayouts", 3, 8, 3, 0),
+            ("serpapi", 5, 2, 0, 2),
+            ("hybrid", 2, 8, 2, 0),
+            ("hybrid", 13, 8, 12, 1),
+            ("hybrid", 20, 2, 12, 2),
+        )
+        for mode, budget, serp_budget, tp_expected, serp_expected in cases:
+            for failure in (False, True):
+                with self.subTest(mode=mode, budget=budget, failure=failure):
+                    _reset_database()
+                    counts = {"tp": 0, "serp": 0}
+
+                    def response(url, params=None):
+                        is_serp = "serpapi.com" in url
+                        counts["serp" if is_serp else "tp"] += 1
+                        payload = ({"search_metadata": {"status": "Success"}}
+                                   if is_serp else {"success": True, "data": []})
+                        return httpx.Response(503 if failure else 200, json=payload,
+                                              request=httpx.Request("GET", url))
+
+                    with TestClient(app) as client, patch.object(
+                        settings, "TRAVELPAYOUTS_TOKEN", "offline-tp"
+                    ), patch.object(settings, "SERPAPI_KEY", "offline-serp"), patch.object(
+                        settings, "MAX_REQUESTS_PER_RUN", budget
+                    ), patch.object(settings, "SERPAPI_MAX_REQUESTS_PER_RUN", serp_budget), patch(
+                        "app.services.collector.build_month_keys", return_value=[date.today().strftime("%Y-%m")]
+                    ), patch("app.services.collector.httpx.Client") as factory:
+                        factory.return_value.__enter__.return_value.get.side_effect = response
+                        result = client.post("/api/v1/collect", params={"mode": mode},
+                                             headers={"X-Collect-Token": "test-operator-secret"})
+                    self.assertEqual(result.status_code, 200)
+                    summary = result.json()
+                    expected = tp_expected + serp_expected
+                    self.assertEqual(counts, {"tp": tp_expected, "serp": serp_expected})
+                    self.assertEqual(summary["requests_made"], expected)
+                    self.assertEqual(summary["status"], "failed" if failure else "completed")
+                    self.assertEqual(summary["error_count"], expected if failure else 0)
+                    self.assertEqual(summary["empty_responses"], 0 if failure else expected)
+                    self.assertEqual(summary["snapshots_saved"], 0)
+                    with SessionLocal() as db:
+                        run = db.get(CollectionRun, summary["run_id"])
+                        self.assertEqual(run.requests_made, expected)
+                        self.assertEqual(run.status, summary["status"])
+                        self.assertEqual(db.query(PriceSnapshot).count(), 0)
+
+    def test_collection_without_credentials_or_budget_makes_no_http_requests(self):
+        cases = (
+            ("single", "", "", 80, 8, "skipped_no_token"),
+            ("hybrid", "", "", 80, 8, "skipped_no_token"),
+            ("single", "offline-tp", "", 0, 8, "skipped_budget"),
+            ("hybrid", "offline-tp", "offline-serp", 0, 8, "skipped_budget"),
+            ("serpapi", "", "offline-serp", 80, 0, "skipped_budget"),
+            ("hybrid", "", "offline-serp", 80, 0, "skipped_budget"),
+        )
+        for mode, tp, serp, budget, serp_budget, expected in cases:
+            with self.subTest(mode=mode, expected=expected):
+                with TestClient(app) as client, patch.object(
+                    settings, "TRAVELPAYOUTS_TOKEN", tp
+                ), patch.object(settings, "SERPAPI_KEY", serp), patch.object(
+                    settings, "MAX_REQUESTS_PER_RUN", budget
+                ), patch.object(settings, "SERPAPI_MAX_REQUESTS_PER_RUN", serp_budget), patch(
+                    "app.services.collector.httpx.Client"
+                ) as factory:
+                    response = client.post("/api/v1/collect", params={"mode": mode},
+                                           headers={"X-Collect-Token": "test-operator-secret"})
+                    factory.return_value.__enter__.return_value.get.assert_not_called()
+                self.assertEqual(response.status_code, 200)
+                summary = response.json()
+                self.assertEqual(summary["status"], expected)
+                self.assertEqual(summary["requests_made"], 0)
+                self.assertEqual(summary["empty_responses"], 0)
+                self.assertEqual(summary["snapshots_saved"], 0)
+
+    def test_alert_validation_and_response_never_echo_credentials(self):
+        marker = "offline-device-secret"
+        with SessionLocal() as db:
+            active, inactive = db.query(Route).order_by(Route.id).limit(2).all()
+            active_id, inactive_id = active.id, inactive.id
+            inactive.is_active = False
+            db.commit()
+        today = date.today()
+        valid = {"device_token": marker, "route_id": active_id,
+                 "departure_date": (today + timedelta(days=7)).isoformat(), "threshold_kzt": "25000.01"}
+        cases = [
+            (404, {"route_id": inactive_id}), (404, {"route_id": 999999}),
+            (422, {"route_id": 0}), (422, {"route_id": True}),
+            (422, {"route_id": 2147483648}), (422, {"route_id": "1"}),
+            (422, {"departure_date": (today - timedelta(days=1)).isoformat()}),
+            (422, {"departure_date": "2026-02-30"}), (422, {"departure_date": None}),
+            (422, {"departure_date": 1893456000}),
+            (422, {"departure_date": "2030-01-01T00:00:00"}),
+            (422, {"device_token": " "}), (422, {"device_token": marker + " x"}),
+            (422, {"device_token": marker + "\x00"}), (422, {"device_token": marker * 20}),
+            (422, {"threshold_kzt": 0}), (422, {"threshold_kzt": True}),
+            (422, {"threshold_kzt": "NaN"}), (422, {"threshold_kzt": "Infinity"}),
+            (422, {"threshold_kzt": "1.001"}), (422, {"threshold_kzt": "10000000000"}),
+        ]
+        with TestClient(app) as client:
+            for expected, changes in cases:
+                with self.subTest(changes=changes):
+                    response = client.post("/api/v1/alerts", json={**valid, **changes})
+                    self.assertEqual(response.status_code, expected)
+                    self.assertNotIn(marker, response.text)
+                    if expected == 422:
+                        self.assertTrue(all("input" not in e and "ctx" not in e for e in response.json()["detail"]))
+            for body in (json.dumps([valid]), '{"device_token":"' + marker + '"'):
+                response = client.post("/api/v1/alerts", content=body, headers={"Content-Type": "application/json"})
+                self.assertEqual(response.status_code, 422)
+                self.assertNotIn(marker, response.text)
+            with SessionLocal() as db:
+                self.assertEqual(db.query(PriceAlert).count(), 0)
+            response = client.post("/api/v1/alerts", json=valid)
+            self.assertEqual(response.status_code, 200)
+            self.assertNotIn(marker, response.text)
+            self.assertEqual(response.json()["threshold_kzt"], 25000.01)
+            self.assertIsNone(response.json()["last_notified_at"])
+        with SessionLocal() as db:
+            self.assertEqual(db.query(PriceAlert).one().threshold_kzt, Decimal("25000.01"))
+
+    def test_failed_alert_and_collection_transactions_preserve_history(self):
+        target = date.today() + timedelta(days=7)
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        with SessionLocal() as db:
+            rid = db.query(Route).order_by(Route.id).first().id
+            db.query(Route).filter(Route.id != rid).update({Route.is_active: False})
+            db.add(PriceSnapshot(route_id=rid, departure_date=target, price_kzt=25000,
+                                 source_found_at=now, collected_at=now, is_fresh=True, days_before_departure=7))
+            db.add(PriceAlert(route_id=rid, departure_date=target, device_token="offline-old-token", threshold_kzt=30000))
+            db.commit()
+        quote = {"price": "10000.25", "provider": "travelpayouts", "found_at": now.isoformat() + "Z"}
+        injected = []
+
+        def fail_commit(session):
+            session.flush()
+            injected.append((session.query(PriceSnapshot).count(), session.query(PriceAlert).count()))
+            session.execute(update(PriceAlert).values(threshold_kzt=0))
+
+        with TestClient(app) as client:
+            event.listen(Session, "before_commit", fail_commit)
+            try:
+                response = client.post("/api/v1/alerts", json={"device_token": "offline-new-token",
+                    "route_id": rid, "departure_date": target.isoformat(), "threshold_kzt": 35000})
+                self.assertEqual(response.status_code, 500)
+                self.assertEqual(response.json(), {"detail": "Failed to persist price alert"})
+                self.assertEqual(injected[-1], (1, 2))
+                with patch.object(settings, "TRAVELPAYOUTS_TOKEN", "offline-tp"), patch.object(
+                    settings, "MAX_REQUESTS_PER_RUN", 1
+                ), patch("app.services.collector.fetch_route_price_from_api", return_value=quote), patch(
+                    "app.services.collector.fetch_travelpayouts_month_quotes",
+                    return_value={"status": "ok", "quotes": [dict(quote, departure_date=target)]}
+                ):
+                    for mode in ("single", "travelpayouts"):
+                        response = client.post("/api/v1/collect", params={"mode": mode},
+                                               headers={"X-Collect-Token": "test-operator-secret"})
+                        self.assertEqual(response.status_code, 500)
+                        self.assertEqual(response.json(), {"detail": "Collection failed"})
+                        self.assertEqual(injected[-1], (2, 1))
+                        history = client.get(f"/api/v1/routes/{rid}/history", params={
+                            "departure_date": target.isoformat(), "only_fresh": False})
+                        self.assertEqual(history.status_code, 200)
+                        self.assertEqual([r["price_kzt"] for r in history.json()], [25000])
+            finally:
+                event.remove(Session, "before_commit", fail_commit)
+            self.assertEqual(len(injected), 3)
+        with SessionLocal() as db:
+            self.assertEqual(db.query(CollectionRun).count(), 0)
+            self.assertEqual(db.query(PriceSnapshot).count(), 1)
+            alert = db.query(PriceAlert).one()
+            self.assertEqual(alert.threshold_kzt, Decimal("30000"))
+            self.assertIsNone(alert.last_notified_at)
+            self.assertIsNone(alert.last_notified_price_kzt)
+
     def test_history_and_analytics_require_departure_date(self):
         target = date.today() + timedelta(days=7)
         other_date = target + timedelta(days=1)
@@ -1182,6 +1464,20 @@ class ApiEndpointTests(unittest.TestCase):
 class CliTests(unittest.TestCase):
     def setUp(self):
         _reset_database()
+
+    def test_cli_failures_and_http_logging_do_not_expose_secrets(self):
+        marker = "offline-secret-in-exception"
+        with patch("app.cli.cmd_collect", side_effect=RuntimeError(marker)), patch(
+            "app.cli.cmd_status", side_effect=RuntimeError(marker)
+        ), contextlib.redirect_stderr(io.StringIO()) as error:
+            self.assertEqual(cli.main(["collect"]), 1)
+            self.assertEqual(cli.main(["status"]), 1)
+            cli.cmd_daemon(max_runs=1)
+        self.assertNotIn(marker, error.getvalue())
+        self.assertEqual(len(error.getvalue().splitlines()), 3)
+        self.assertTrue(engine.hide_parameters)
+        self.assertGreaterEqual(logging.getLogger("httpx").getEffectiveLevel(), logging.WARNING)
+        self.assertGreaterEqual(logging.getLogger("httpcore").getEffectiveLevel(), logging.WARNING)
 
     def test_cli_plan_collect_and_status(self):
         summary_file = _TEST_TMPDIR / "cli_summary.md"

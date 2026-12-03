@@ -7,11 +7,11 @@ from app.config import settings
 
 def _build_engine(url: str, pooled_runtime: bool = True) -> Engine:
     if url.startswith("postgresql"):
-        kwargs: dict = {"pool_pre_ping": True}
+        kwargs: dict = {"pool_pre_ping": True, "hide_parameters": True}
         if pooled_runtime:
             kwargs["pool_recycle"] = 300
         return create_engine(url, **kwargs)
-    return create_engine(url, pool_pre_ping=True)
+    return create_engine(url, pool_pre_ping=True, hide_parameters=True)
 
 
 engine = _build_engine(settings.DATABASE_URL, pooled_runtime=True)

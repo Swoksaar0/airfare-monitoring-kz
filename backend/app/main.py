@@ -2,7 +2,9 @@ from contextlib import asynccontextmanager
 from datetime import date
 import secrets
 from typing import List, Optional
-from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
 
@@ -50,6 +52,14 @@ app.add_middleware(
 )
 
 
+@app.exception_handler(RequestValidationError)
+async def validation_error_response(request: Request, exc: RequestValidationError):
+    return JSONResponse(status_code=422, content={"detail": [
+        {"loc": error["loc"], "type": error["type"], "msg": "Invalid request value"}
+        for error in exc.errors()
+    ]})
+
+
 def _extract_operator_token(
     x_collect_token: Optional[str],
     authorization: Optional[str],
@@ -81,15 +91,17 @@ def trigger_price_collection(
 ):
     provided = _extract_operator_token(x_collect_token, authorization)
     if not settings.COLLECT_API_KEY or not provided or not secrets.compare_digest(
-        provided, settings.COLLECT_API_KEY
+        provided.encode("utf-8"), settings.COLLECT_API_KEY.encode("utf-8")
     ):
         raise HTTPException(status_code=401, detail="Operator authorization required")
 
-    if mode == "single":
-        result = collect_prices_for_active_routes(db, days_ahead=days_ahead)
-    else:
-        result = run_automated_collection(db, mode=mode, trigger_mode="api")
-    return result
+    try:
+        if mode == "single":
+            return collect_prices_for_active_routes(db, days_ahead=days_ahead)
+        return run_automated_collection(db, mode=mode, trigger_mode="api")
+    except Exception:
+        db.rollback()
+        raise HTTPException(status_code=500, detail="Collection failed") from None
 
 
 @app.get("/api/v1/collection-runs", response_model=List[CollectionRunOut], tags=["Collector"])
@@ -154,16 +166,21 @@ def get_route_analytics(
 
 @app.post("/api/v1/alerts", response_model=AlertOut, tags=["Alerts"])
 def create_price_alert(payload: AlertCreate, db: Session = Depends(get_db)):
-    route = db.query(Route).filter_by(id=payload.route_id, is_active=True).first()
-    if not route:
-        raise HTTPException(status_code=404, detail="Route not found")
-
-    alert = PriceAlert(**payload.model_dump())
     try:
+        route = db.query(Route).filter_by(id=payload.route_id, is_active=True).first()
+        if not route:
+            raise HTTPException(status_code=404, detail="Route not found")
+
+        alert = PriceAlert(**payload.model_dump())
         db.add(alert)
-        db.commit()
+        db.flush()
         db.refresh(alert)
+        response = AlertOut.model_validate(alert)
+        db.commit()
+    except HTTPException:
+        db.rollback()
+        raise
     except Exception:
         db.rollback()
-        raise HTTPException(status_code=500, detail="Failed to persist price alert")
-    return alert
+        raise HTTPException(status_code=500, detail="Failed to persist price alert") from None
+    return response
