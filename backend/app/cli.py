@@ -163,10 +163,10 @@ def cmd_daemon(
             try:
                 result = cmd_collect(mode=mode)
                 print(json.dumps({"daemon_iteration": run_number, **result}, ensure_ascii=False), flush=True)
-            except Exception as exc:
+            except Exception:
                 print(
                     json.dumps(
-                        {"daemon_iteration": run_number, "status": "error", "detail": str(exc)},
+                        {"daemon_iteration": run_number, "status": "error", "detail": "Collection failed"},
                         ensure_ascii=False,
                     ),
                     file=sys.stderr,
@@ -243,16 +243,25 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(json.dumps(cmd_plan(), indent=2, ensure_ascii=False))
         return 0
     if args.command == "collect":
-        result = cmd_collect(
-            mode=args.mode,
-            days_ahead=args.days_ahead,
-            summary_markdown=args.summary_markdown,
-            force_serpapi=args.force_serpapi,
-        )
+        try:
+            result = cmd_collect(
+                mode=args.mode,
+                days_ahead=args.days_ahead,
+                summary_markdown=args.summary_markdown,
+                force_serpapi=args.force_serpapi,
+            )
+        except Exception:
+            print(json.dumps({"status": "error", "detail": "Collection failed"}), file=sys.stderr)
+            return 1
         print(json.dumps(result, indent=2, ensure_ascii=False))
         return 0
     if args.command == "status":
-        print(json.dumps(cmd_status(), indent=2, ensure_ascii=False))
+        try:
+            result = cmd_status()
+        except Exception:
+            print(json.dumps({"status": "error", "detail": "Status unavailable"}), file=sys.stderr)
+            return 1
+        print(json.dumps(result, indent=2, ensure_ascii=False))
         return 0
     if args.command == "daemon":
         cmd_daemon(
