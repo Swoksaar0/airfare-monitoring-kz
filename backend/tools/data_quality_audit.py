@@ -297,7 +297,7 @@ def analyze(routes, snapshots, *, schema, as_of, freshness_hours=48, daily=None,
                                   'note': 'Coverage only, not independent fare labels or ML readiness. Same-day offers are collapsed; sightings are not new source observations. Backfill and cache may repeat information.'}}
 
 
-def read_dataset(conn, as_of, freshness_hours):
+def load_dataset(conn):
     inspector = inspect(conn)
     tables = set(inspector.get_table_names(schema='public'))
     cols = {c['name'] for c in inspector.get_columns('price_snapshots', schema='public')}
@@ -312,10 +312,13 @@ def read_dataset(conn, as_of, freshness_hours):
         table = Table(name, MetaData(), schema='public', autoload_with=conn, resolve_fks=False)
         return [dict(r) for r in conn.execute(select(*(table.c[k] for k in fields))).mappings()]
 
-    return analyze(read('routes', ROUTES), read('price_snapshots', CURRENT if schema == 'current' else LEGACY),
-                   schema=schema, as_of=as_of, freshness_hours=freshness_hours,
-                   daily=read('daily_observations', DAILY) if schema == 'legacy' else None,
-                   runs=read('collection_runs', RUNS) if schema == 'current' else None)
+    return dict(routes=read('routes', ROUTES), snapshots=read('price_snapshots', CURRENT if schema == 'current' else LEGACY),
+                schema=schema, daily=read('daily_observations', DAILY) if schema == 'legacy' else None,
+                runs=read('collection_runs', RUNS) if schema == 'current' else None)
+
+
+def read_dataset(conn, as_of, freshness_hours):
+    return analyze(**load_dataset(conn), as_of=as_of, freshness_hours=freshness_hours)
 
 
 def guarded_url(value):
