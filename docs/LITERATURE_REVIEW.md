@@ -3,6 +3,8 @@
 **Status:** research draft for student and supervisor review, updated 24 October 2026.  
 **Related issues:** [#7](https://github.com/Swoksaar0/airfare-monitoring-kz/issues/7), [#13](https://github.com/Swoksaar0/airfare-monitoring-kz/issues/13).
 
+> **December research addendum:** see [backend/data source inspection and project implications](LITERATURE_BACKEND_REVIEW.md). The October corpus, original findings and proposed division of reading remain preserved; actual student and peer review are pending.
+
 ## Purpose and selection
 
 This review supports a Flutter application for monitoring and analyzing airfare dynamics on 10–15 selected domestic directions in Kazakhstan. It asks how to obtain interpretable observations, evaluate forecasts without future information, and communicate price histories on a phone.

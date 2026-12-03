@@ -7,8 +7,9 @@ Prepared on 23 October 2026 for the 24 October checkpoint. All documents are dra
 | Material | File | Related issue |
 | --- | --- | --- |
 | Critical literature review: 14 sources, 10 scholarly publications | [LITERATURE_REVIEW.md](LITERATURE_REVIEW.md) | [#7](https://github.com/Swoksaar0/airfare-monitoring-kz/issues/7), [#13](https://github.com/Swoksaar0/airfare-monitoring-kz/issues/13) |
+| December backend/data literature addendum | [LITERATURE_BACKEND_REVIEW.md](LITERATURE_BACKEND_REVIEW.md) | [#13](https://github.com/Swoksaar0/airfare-monitoring-kz/issues/13) |
 | Existing services: 3 systems × 8 criteria | [EXISTING_SYSTEMS.md](EXISTING_SYSTEMS.md) | [#3](https://github.com/Swoksaar0/airfare-monitoring-kz/issues/3) |
-| Technology choices: 3 decisions × 3 candidates | [TECHNOLOGY_COMPARISON.md](TECHNOLOGY_COMPARISON.md) | [#11](https://github.com/Swoksaar0/airfare-monitoring-kz/issues/11) |
+| Technology choices: October comparison and December update (six decisions; hosting, scheduling and planned ML included) | [TECHNOLOGY_COMPARISON.md](TECHNOLOGY_COMPARISON.md#2-december-2026--technology-decision-update) | [#11](https://github.com/Swoksaar0/airfare-monitoring-kz/issues/11) |
 | Proposal and scope | [PROJECT_PROPOSAL.md](PROJECT_PROPOSAL.md) | [#1](https://github.com/Swoksaar0/airfare-monitoring-kz/issues/1) |
 | Functional/non-functional requirements | [REQUIREMENTS.md](REQUIREMENTS.md) | [#4](https://github.com/Swoksaar0/airfare-monitoring-kz/issues/4) |
 | Architecture with current components, ERD and target data flow | [ARCHITECTURE.md](ARCHITECTURE.md) | [#5](https://github.com/Swoksaar0/airfare-monitoring-kz/issues/5), [#12](https://github.com/Swoksaar0/airfare-monitoring-kz/issues/12) |
