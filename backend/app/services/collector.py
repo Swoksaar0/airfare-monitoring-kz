@@ -685,33 +685,39 @@ def run_automated_collection(
     months = build_month_keys(today, months=2 if today.day < 20 else 3)
     cohort_dates = build_fixed_cohort_dates(today, weeks_ahead=5)
 
-    # Preload active future snapshots and alerts in 2 queries so remote DB runs stay fast.
-    existing_snapshots = (
-        db.query(PriceSnapshot)
-        .filter(PriceSnapshot.departure_date >= today)
-        .order_by(PriceSnapshot.collected_at.asc(), PriceSnapshot.id.asc())
-        .all()
-    )
     by_obs_key: dict[str, PriceSnapshot] = {}
     latest_by_slot: dict[tuple, PriceSnapshot] = {}
-    for snap in existing_snapshots:
-        if snap.observation_key:
-            by_obs_key[snap.observation_key] = snap
-        if not snap.is_demo:
-            latest_by_slot[_cache_slot(snap.route_id, _snapshot_fields(snap))] = snap
-            try:
-                by_obs_key.setdefault(_snapshot_observation_key(snap), snap)
-            except ValueError:
-                continue
-
-    active_alerts = (
-        db.query(PriceAlert)
-        .filter(PriceAlert.is_active.is_(True), PriceAlert.departure_date >= today)
-        .all()
-    )
     alerts_by_slot: dict[tuple[int, date], list[PriceAlert]] = {}
-    for alert in active_alerts:
-        alerts_by_slot.setdefault((alert.route_id, alert.departure_date), []).append(alert)
+    loaded_slots: set[tuple[int, date]] = set()
+
+    def preload_slots(route_id: int, dates: set[date]) -> None:
+        missing = {d for d in dates if (route_id, d) not in loaded_slots}
+        if not missing:
+            return
+        snapshots = (
+            db.query(PriceSnapshot)
+            .filter(PriceSnapshot.route_id == route_id, PriceSnapshot.departure_date.in_(missing))
+            .order_by(PriceSnapshot.collected_at.asc(), PriceSnapshot.id.asc())
+            .all()
+        )
+        for snap in snapshots:
+            if snap.observation_key:
+                by_obs_key[snap.observation_key] = snap
+            if not snap.is_demo:
+                latest_by_slot[_cache_slot(snap.route_id, _snapshot_fields(snap))] = snap
+                try:
+                    by_obs_key.setdefault(_snapshot_observation_key(snap), snap)
+                except ValueError:
+                    continue
+        alerts = (
+            db.query(PriceAlert)
+            .filter(PriceAlert.route_id == route_id, PriceAlert.departure_date.in_(missing),
+                    PriceAlert.is_active.is_(True))
+            .all()
+        )
+        for alert in alerts:
+            alerts_by_slot.setdefault((alert.route_id, alert.departure_date), []).append(alert)
+        loaded_slots.update((route_id, d) for d in missing)
 
     run = CollectionRun(
         trigger_mode=trigger_mode,
@@ -764,7 +770,9 @@ def run_automated_collection(
                             empty_responses += 1
                             tp_stats["empty"] += 1
                             continue
-                        for quote in res.get("quotes", []):
+                        quotes = res.get("quotes", [])
+                        preload_slots(route.id, {quote["departure_date"] for quote in quotes})
+                        for quote in quotes:
                             dep_date = quote["departure_date"]
                             try:
                                 saved, dup, alerts = _persist_quote_batched(
@@ -845,6 +853,7 @@ def run_automated_collection(
                                 empty_responses += 1
                                 serp_stats["empty"] += 1
                                 continue
+                            preload_slots(route.id, {dep_date})
                             try:
                                 saved, dup, alerts = _persist_quote_batched(
                                     db,

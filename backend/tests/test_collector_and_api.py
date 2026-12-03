@@ -1722,5 +1722,143 @@ class PostMergeIntegrityTests(unittest.TestCase):
                 self.assertEqual(cli.main(["collect"]), 0)
 
 
+class CollectorPerformanceTests(unittest.TestCase):
+    def setUp(self):
+        _reset_database()
+        self.now = datetime.now(timezone.utc).replace(tzinfo=None, microsecond=0)
+        self.target = self.now.date() + timedelta(days=7)
+
+    @contextlib.contextmanager
+    def snapshot_queries(self):
+        statements = []
+
+        def capture(conn, cursor, statement, parameters, context, executemany):
+            sql = statement.lower().strip()
+            if sql.startswith("select") and ("from price_snapshots" in sql or "from price_alerts" in sql):
+                statements.append(sql)
+
+        event.listen(engine, "before_cursor_execute", capture)
+        try:
+            yield statements
+        finally:
+            event.remove(engine, "before_cursor_execute", capture)
+
+    def test_skipped_runs_do_not_load_snapshots_or_alerts(self):
+        for mode, tp, serp, budget, serp_budget, status in (
+            ("hybrid", "", "", 80, 8, "skipped_no_token"),
+            ("travelpayouts", "", "offline", 80, 8, "skipped_no_token"),
+            ("travelpayouts", "offline", "", 0, 8, "skipped_budget"),
+            ("serpapi", "", "offline", 80, 0, "skipped_budget"),
+        ):
+            with self.subTest(mode=mode, status=status), SessionLocal() as db, patch.object(
+                settings, "TRAVELPAYOUTS_TOKEN", tp
+            ), patch.object(settings, "SERPAPI_KEY", serp), patch.object(
+                settings, "MAX_REQUESTS_PER_RUN", budget
+            ), patch.object(settings, "SERPAPI_MAX_REQUESTS_PER_RUN", serp_budget), patch(
+                "app.services.collector._serpapi_attempted_today", return_value=False
+            ), patch("app.services.collector.httpx.Client.get") as get, self.snapshot_queries() as queries:
+                result = run_automated_collection(db, mode=mode)
+                self.assertEqual(result["status"], status)
+                self.assertEqual(result["requests_made"], 0)
+                self.assertEqual(queries, [])
+                get.assert_not_called()
+                self.assertEqual(db.get(CollectionRun, result["run_id"]).status, status)
+
+    def test_no_active_routes_does_not_load_history(self):
+        with SessionLocal() as db:
+            db.query(Route).update({Route.is_active: False})
+            db.commit()
+            with patch.object(settings, "TRAVELPAYOUTS_TOKEN", "offline"), patch.object(
+                settings, "SERPAPI_KEY", ""
+            ), self.snapshot_queries() as queries:
+                result = run_automated_collection(db, mode="travelpayouts")
+            self.assertEqual(result["status"], "skipped_no_routes")
+            self.assertEqual(queries, [])
+
+    def test_empty_and_failed_responses_do_not_load_history(self):
+        for response, expected in (({"status": "no_offer"}, "completed"),
+                                   ({"status": "provider_error"}, "failed")):
+            with self.subTest(response=response), SessionLocal() as db, patch.object(
+                settings, "TRAVELPAYOUTS_TOKEN", "offline"
+            ), patch.object(settings, "MAX_REQUESTS_PER_RUN", 1), patch(
+                "app.services.collector.fetch_travelpayouts_month_quotes", return_value=response
+            ), self.snapshot_queries() as queries:
+                result = run_automated_collection(db, mode="travelpayouts")
+                self.assertEqual(result["status"], expected)
+                self.assertEqual(result["requests_made"], 1)
+                self.assertEqual(queries, [])
+
+    def test_scoped_preload_keeps_legacy_replay_and_excludes_unrelated_history(self):
+        from app.services import collector
+        raw = {"price": "25000.01", "provider": "travelpayouts", "is_cached": True,
+               "found_at": (self.now - timedelta(minutes=5)).isoformat() + "Z"}
+        with SessionLocal() as db:
+            routes = db.query(Route).order_by(Route.id).all()
+            rid, other = routes[0].id, routes[1].id
+            for route_id, day, key in ((rid, self.target, "legacy-target"),
+                                       (other, self.target, "other-route"),
+                                       (rid, self.target + timedelta(days=1), "other-date")):
+                row = normalize_and_validate_quote(raw, day)
+                row["collected_at"] = self.now - timedelta(days=60)
+                row["last_seen_at"] = row["collected_at"]
+                db.add(PriceSnapshot(route_id=route_id, observation_key=key, **row))
+            db.commit()
+            response = {"status": "ok", "quotes": [dict(raw, departure_date=self.target)]}
+            with patch.object(settings, "TRAVELPAYOUTS_TOKEN", "offline"), patch.object(
+                settings, "MAX_REQUESTS_PER_RUN", 1
+            ), patch("app.services.collector.fetch_travelpayouts_month_quotes", return_value=response), patch.object(
+                collector, "_snapshot_observation_key", wraps=collector._snapshot_observation_key
+            ) as hash_row, self.snapshot_queries() as queries:
+                result = run_automated_collection(db, mode="travelpayouts")
+            self.assertEqual((result["snapshots_saved"], result["duplicates_skipped"]), (0, 1))
+            self.assertEqual(hash_row.call_count, 1)
+            self.assertEqual(len(queries), 2)
+            self.assertTrue(all("route_id =" in q and "departure_date in" in q for q in queries))
+            rows = {r.observation_key: r.seen_count for r in db.query(PriceSnapshot).all()}
+            self.assertEqual(rows, {"legacy-target": 2, "other-route": 1, "other-date": 1})
+
+    def test_shared_slot_across_tiers_is_loaded_once_and_pending_quotes_preserved(self):
+        raw = {"price": 25000, "provider": "travelpayouts", "is_cached": True}
+        serp = dict(raw, provider="serpapi_google_flights")
+        with SessionLocal() as db:
+            rid = db.query(Route).order_by(Route.id).first().id
+            db.query(Route).filter(Route.id != rid).update({Route.is_active: False})
+            db.commit()
+            with patch.object(settings, "TRAVELPAYOUTS_TOKEN", "offline"), patch.object(
+                settings, "SERPAPI_KEY", "offline"
+            ), patch.object(settings, "MAX_REQUESTS_PER_RUN", 2), patch.object(
+                settings, "SERPAPI_MAX_REQUESTS_PER_RUN", 1
+            ), patch("app.services.collector.build_month_keys", return_value=[self.target.strftime("%Y-%m")]), patch(
+                "app.services.collector.build_fixed_cohort_dates", return_value=[self.target]
+            ), patch("app.services.collector.fetch_travelpayouts_month_quotes", return_value={
+                "status": "ok", "quotes": [dict(raw, departure_date=self.target)] * 2
+            }), patch("app.services.collector.fetch_serpapi_google_flights_quotes", return_value={
+                "status": "ok", "cheapest": serp
+            }), self.snapshot_queries() as queries:
+                result = run_automated_collection(db, mode="hybrid", force_serpapi=True)
+            self.assertEqual((result["requests_made"], result["snapshots_saved"], result["duplicates_skipped"]), (2, 2, 1))
+            self.assertEqual(len(queries), 2)
+            rows = {r.provider: r.seen_count for r in db.query(PriceSnapshot).all()}
+            self.assertEqual(rows, {"travelpayouts": 2, "serpapi_google_flights": 1})
+
+    def test_scoped_preload_preserves_demo_collision_rejection(self):
+        raw = {"price": 25000, "provider": "travelpayouts", "found_at": self.now.isoformat() + "Z"}
+        with SessionLocal() as db:
+            rid = db.query(Route).order_by(Route.id).first().id
+            normalized = normalize_and_validate_quote(raw, self.target)
+            key = _compute_observation_key(rid, normalized)
+            normalized["is_demo"] = True
+            db.add(PriceSnapshot(route_id=rid, observation_key=key, **normalized))
+            db.commit()
+            with patch.object(settings, "TRAVELPAYOUTS_TOKEN", "offline"), patch.object(
+                settings, "MAX_REQUESTS_PER_RUN", 1
+            ), patch("app.services.collector.fetch_travelpayouts_month_quotes", return_value={
+                "status": "ok", "quotes": [dict(raw, departure_date=self.target)]
+            }):
+                result = run_automated_collection(db, mode="travelpayouts")
+            self.assertEqual((result["status"], result["error_count"], result["snapshots_saved"]), ("failed", 1, 0))
+            self.assertEqual(db.query(PriceSnapshot).one().seen_count, 1)
+
+
 if __name__ == "__main__":
     unittest.main()
