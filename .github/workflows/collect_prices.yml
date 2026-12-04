@@ -70,8 +70,12 @@ jobs:
             FORCE_FLAG="--force-serpapi"
           fi
 
-          python -m app.cli collect --mode "$SELECTED_MODE" $FORCE_FLAG --summary-markdown run_summary.md
-          cat run_summary.md >> "$GITHUB_STEP_SUMMARY"
+          result=0
+          python -m app.cli collect --mode "$SELECTED_MODE" $FORCE_FLAG --summary-markdown run_summary.md || result=$?
+          if [ -f run_summary.md ]; then
+            cat run_summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$result"
 
       - name: Upload fallback SQLite snapshot
         if: always() && env.USED_LOCAL_SQLITE == '1'

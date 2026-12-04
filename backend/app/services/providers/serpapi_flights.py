@@ -7,7 +7,7 @@ from typing import Optional
 import httpx
 
 from app.money import validate_quote_price
-from app.services.providers.responses import provider_failure
+from app.services.providers.responses import departure_calendar_date, provider_failure
 
 SERPAPI_SEARCH_URL = "https://serpapi.com/search.json"
 
@@ -57,12 +57,30 @@ def _parse_flight_departure_time(leg: dict) -> Optional[str]:
     if not raw_time:
         return None
     text = str(raw_time).strip()
-    for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S"):
-        try:
-            return datetime.strptime(text, fmt).isoformat()
-        except ValueError:
-            continue
-    return None
+    try:
+        departure_calendar_date(text)
+        if len(text) == 10:
+            return None
+        return datetime.fromisoformat(text).isoformat()
+    except ValueError:
+        return None
+
+
+def _search_observation_time(metadata: object) -> Optional[str]:
+    if not isinstance(metadata, dict):
+        return None
+    value = metadata.get("created_at")
+    if not isinstance(value, str):
+        return None
+    try:
+        if value.endswith(" UTC"):
+            value = value[:-4] + "+00:00"
+        instant = datetime.fromisoformat(value)
+        if instant.tzinfo is None or instant.utcoffset() is None:
+            return None
+        return instant.astimezone(timezone.utc).isoformat()
+    except (ValueError, OverflowError):
+        return None
 
 
 def fetch_serpapi_google_flights_quotes(
@@ -73,7 +91,7 @@ def fetch_serpapi_google_flights_quotes(
     direct_only: bool = True,
     client: Optional[httpx.Client] = None,
 ) -> dict:
-    """Query SerpApi Google Flights for live one-way KZT fares on a specific route/date."""
+    """Query SerpApi Google Flights for one-way KZT fares (cache permitted) on a specific route/date."""
     if not api_key:
         return {
             "status": "skipped_no_token",
@@ -121,12 +139,14 @@ def fetch_serpapi_google_flights_quotes(
         return provider_failure("serpapi_google_flights", status="invalid_payload", reason="Expected flight lists")
     itineraries = [item for items in buckets for item in items]
 
-    observed_at = datetime.now(timezone.utc).isoformat()
+    observed_at = _search_observation_time(metadata)
     parsed_quotes: list[dict] = []
     invalid_prices = 0
+    invalid_quotes = 0
 
     for itinerary in itineraries:
         if not isinstance(itinerary, dict):
+            invalid_quotes += 1
             continue
         try:
             price = validate_quote_price(itinerary.get("price"))
@@ -135,17 +155,20 @@ def fetch_serpapi_google_flights_quotes(
             continue
 
         legs = itinerary.get("flights")
-        if not isinstance(legs, list) or not legs:
+        if not isinstance(legs, list) or not legs or not all(isinstance(leg, dict) for leg in legs):
+            invalid_quotes += 1
             continue
 
-        first_leg = legs[0] if isinstance(legs[0], dict) else {}
-        last_leg = legs[-1] if isinstance(legs[-1], dict) else {}
+        first_leg = legs[0]
+        last_leg = legs[-1]
 
         dep_airport = first_leg.get("departure_airport")
         arr_airport = last_leg.get("arrival_airport")
-        if isinstance(dep_airport, dict) and dep_airport.get("id") and dep_airport.get("id") != origin:
+        if not isinstance(dep_airport, dict) or dep_airport.get("id") != origin:
+            invalid_quotes += 1
             continue
-        if isinstance(arr_airport, dict) and arr_airport.get("id") and arr_airport.get("id") != destination:
+        if not isinstance(arr_airport, dict) or arr_airport.get("id") != destination:
+            invalid_quotes += 1
             continue
 
         transfers = max(len(legs) - 1, 0)
@@ -154,6 +177,12 @@ def fetch_serpapi_google_flights_quotes(
 
         airline_code, flight_number = _extract_airline_and_flight(first_leg)
         flight_dep_at = _parse_flight_departure_time(first_leg)
+        try:
+            if departure_calendar_date(flight_dep_at) != dep_date:
+                raise ValueError("Departure date does not match target")
+        except ValueError:
+            invalid_quotes += 1
+            continue
         raw_sha = hashlib.sha256(
             json.dumps(itinerary, sort_keys=True, default=str).encode("utf-8")
         ).hexdigest()
@@ -168,7 +197,7 @@ def fetch_serpapi_google_flights_quotes(
                 "found_at": observed_at,
                 "flight_departure_at": flight_dep_at,
                 "provider": "serpapi_google_flights",
-                "is_cached": False,
+                "is_cached": True,
                 "is_synthetic": False,
                 "raw_payload_sha256": raw_sha,
             }
@@ -176,8 +205,9 @@ def fetch_serpapi_google_flights_quotes(
 
     if not parsed_quotes:
         return {
-            "status": "invalid_payload" if invalid_prices else "no_offer",
+            "status": "invalid_payload" if invalid_prices or invalid_quotes else "no_offer",
             "invalid_prices": invalid_prices,
+            "invalid_quotes": invalid_quotes,
             "provider": "serpapi_google_flights",
             "quotes": [],
             "is_synthetic": False,
@@ -189,6 +219,7 @@ def fetch_serpapi_google_flights_quotes(
         "provider": "serpapi_google_flights",
         "quotes": parsed_quotes,
         "invalid_prices": invalid_prices,
+        "invalid_quotes": invalid_quotes,
         "cheapest": parsed_quotes[0],
         "is_synthetic": False,
     }

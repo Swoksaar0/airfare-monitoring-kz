@@ -254,7 +254,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             print(json.dumps({"status": "error", "detail": "Collection failed"}), file=sys.stderr)
             return 1
         print(json.dumps(result, indent=2, ensure_ascii=False))
-        return 0
+        return 1 if result.get("status") == "failed" else 0
     if args.command == "status":
         try:
             result = cmd_status()

@@ -1,5 +1,6 @@
 import atexit
 import contextlib
+import copy
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import io
@@ -188,7 +189,7 @@ class MoneyValidationTests(unittest.TestCase):
 
     def test_serpapi_rejects_invalid_prices_before_selection(self):
         target = date.today() + timedelta(days=7)
-        leg = {"departure_airport": {"id": "ALA"}, "arrival_airport": {"id": "NQZ"}}
+        leg = {"departure_airport": {"id": "ALA", "time": f"{target} 07:30"}, "arrival_airport": {"id": "NQZ"}}
         payload = {"best_flights": [
             {"price": value, "flights": [leg]}
             for value in (True, "NaN", "0.005", 10000001, "21000.01", 20000)
@@ -646,6 +647,16 @@ class SerpApiAdapterTests(unittest.TestCase):
     def setUp(self):
         _reset_database()
 
+    def _matching_response(self, payload, params):
+        result = copy.deepcopy(payload)
+        result["search_metadata"]["created_at"] = datetime.now(timezone.utc).isoformat()
+        for key in ("best_flights", "other_flights"):
+            for itinerary in result.get(key, []):
+                legs = itinerary["flights"]
+                legs[0]["departure_airport"] = {"id": params["departure_id"], "time": params["outbound_date"] + " 07:30"}
+                legs[-1]["arrival_airport"]["id"] = params["arrival_id"]
+        return httpx.Response(200, json=result, request=httpx.Request("GET", "https://example.invalid"))
+
     def test_serpapi_parses_direct_cheapest_quote_and_respects_budget(self):
         target = date.today() + timedelta(days=7)
         mock_payload = {
@@ -713,20 +724,22 @@ class SerpApiAdapterTests(unittest.TestCase):
         self.assertEqual(res["cheapest"]["price"], 19900.0)
         self.assertEqual(res["cheapest"]["airline"], "FS")
         self.assertEqual(res["cheapest"]["flight_number"], "7121")
-        self.assertFalse(res["cheapest"]["is_cached"])
+        self.assertTrue(res["cheapest"]["is_cached"])
+        self.assertIsNone(res["cheapest"]["found_at"])
 
         with SessionLocal() as db, patch.object(settings, "SERPAPI_KEY", "test-serp-key"), patch.object(
             settings, "SERPAPI_MAX_REQUESTS_PER_RUN", 3
         ), patch("app.services.collector.httpx.Client") as mock_http_cls:
             mock_http_cls.return_value.__enter__.return_value.get.side_effect = (
-                lambda url, params=None: mock_client.get(url, params=params)
+                lambda url, params=None: self._matching_response(mock_payload, params)
             )
             summary = run_automated_collection(db, mode="serpapi", trigger_mode="test")
             self.assertEqual(summary["requests_made"], 3)
             live_rows = db.query(PriceSnapshot).filter_by(provider="serpapi_google_flights").all()
             self.assertGreaterEqual(len(live_rows), 1)
-            self.assertFalse(live_rows[0].is_cached)
+            self.assertTrue(live_rows[0].is_cached)
             self.assertIsNotNone(live_rows[0].source_found_at)
+            self.assertEqual(summary["error_count"], 0)
 
     def test_serpapi_daily_guard_counts_empty_and_failed_attempts(self):
         for status_code, expected in ((200, "completed"), (503, "failed")):
@@ -813,7 +826,7 @@ class SerpApiAdapterTests(unittest.TestCase):
             settings, "SERPAPI_MAX_REQUESTS_PER_RUN", 2
         ), patch("app.services.collector.httpx.Client") as mock_http_cls:
             mock_http_cls.return_value.__enter__.return_value.get.side_effect = (
-                lambda url, params=None: mock_client.get(url, params=params)
+                lambda url, params=None: self._matching_response(mock_payload, params)
             )
             first = run_automated_collection(db, mode="serpapi", trigger_mode="test")
             self.assertEqual(first["status"], "completed")
@@ -1504,6 +1517,209 @@ class CliTests(unittest.TestCase):
         status_json = json.loads(status_buf.getvalue())
         self.assertEqual(status_json["routes_count"], 12)
         self.assertEqual(len(status_json["recent_runs"]), 1)
+
+
+class PostMergeIntegrityTests(unittest.TestCase):
+    def setUp(self):
+        _reset_database()
+        self.today = date.today()
+        self.target = self.today + timedelta(days=7)
+        self.now = datetime.now(timezone.utc).replace(microsecond=0)
+
+    def response(self, payload):
+        return httpx.Response(200, json=payload, request=httpx.Request("GET", "https://example.invalid"))
+
+    def tp_item(self, target, **fields):
+        return {"origin": "ALA", "destination": "NQZ", "departure_at": f"{target}T00:15:00+05:00",
+                "price": 25000, "transfers": 0, **fields}
+
+    def serp_payload(self, target, metadata=None):
+        return {"search_metadata": {"status": "Success", **(metadata or {})}, "best_flights": [
+            {"price": 25000, "flights": [{"departure_airport": {"id": "ALA", "time": f"{target} 07:30"},
+                "arrival_airport": {"id": "NQZ"}, "flight_number": "KC 123"}]}]}
+
+    def test_single_provider_checks_local_calendar_date_before_utc_conversion(self):
+        with patch.object(settings, "TRAVELPAYOUTS_TOKEN", "offline"), patch("httpx.Client.get") as get:
+            for value in (self.target + timedelta(days=1), "bad-date", None):
+                with self.subTest(value=value):
+                    item = self.tp_item(self.target, departure_at=value.isoformat() if isinstance(value, date) else value)
+                    get.return_value = self.response({"data": [item]})
+                    result = fetch_route_price_from_api("ALA", "NQZ", self.target)
+                    self.assertEqual(result["status"], "invalid_payload")
+                    self.assertNotIn("price", result)
+            get.return_value = self.response({"data": [self.tp_item(self.target)]})
+            result = fetch_route_price_from_api("ALA", "NQZ", self.target)
+            self.assertEqual(result["status"], "ok")
+            normalized = normalize_and_validate_quote(result, self.target)
+            self.assertEqual(normalized["departure_date"], self.target)
+            self.assertEqual(normalized["flight_departure_at"].date(), self.target - timedelta(days=1))
+
+    def test_month_checks_date_and_filters_invalid_cheapest_before_selection(self):
+        today = date(2026, 12, 1)
+        target = date(2026, 12, 7)
+        client = MagicMock()
+        invalid = [self.tp_item(date(2027, 1, 7)), self.tp_item(target, departure_at="2026-12-07broken"),
+                   self.tp_item(target, price=1000, transfers={"invalid": 1}),
+                   self.tp_item(target, price=2000, transfers=True)]
+        with patch.object(settings, "TRAVELPAYOUTS_TOKEN", "offline"):
+            client.get.return_value = self.response({"data": invalid + [self.tp_item(target)]})
+            result = fetch_travelpayouts_month_quotes("ALA", "NQZ", "2026-12", today, client)
+            self.assertEqual(result["status"], "ok")
+            self.assertEqual(result["invalid_quotes"], 4)
+            self.assertEqual(len(result["quotes"]), 1)
+            self.assertEqual(result["quotes"][0]["price"], Decimal("25000.00"))
+            client.get.return_value = self.response({"data": invalid})
+            result = fetch_travelpayouts_month_quotes("ALA", "NQZ", "2026-12", today, client)
+            self.assertEqual(result["status"], "invalid_payload")
+            self.assertEqual(result["invalid_quotes"], 4)
+
+    def test_transfers_require_bounded_nonnegative_integer(self):
+        for value in (True, False, None, [], {}, {"bad": 1}, 1.5, 1.0, "1", -1, 2147483648):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                normalize_and_validate_quote({"price": 25000, "transfers": value}, self.target)
+        for value in (0, 1, 2):
+            self.assertEqual(normalize_and_validate_quote({"price": 25000, "transfers": value}, self.target)["transfers"], value)
+
+    def test_batch_persists_valid_quote_despite_malformed_transfers(self):
+        with SessionLocal() as db:
+            rid = db.query(Route).filter_by(origin_iata="ALA", destination_iata="NQZ").one().id
+            db.query(Route).filter(Route.id != rid).update({Route.is_active: False})
+            db.commit()
+            payload = {"data": [self.tp_item(self.target, price=1000, transfers={"bad": 1}), self.tp_item(self.target)]}
+            with patch.object(settings, "TRAVELPAYOUTS_TOKEN", "offline"), patch.object(settings, "MAX_REQUESTS_PER_RUN", 1), patch(
+                "app.services.collector.build_month_keys", return_value=[self.target.strftime("%Y-%m")]
+            ), patch("httpx.Client.get", return_value=self.response(payload)):
+                result = run_automated_collection(db, mode="travelpayouts")
+            self.assertEqual(result["status"], "partial")
+            self.assertEqual(result["error_count"], 1)
+            self.assertEqual(result["snapshots_saved"], 1)
+            self.assertEqual(db.query(PriceSnapshot).one().price_kzt, Decimal("25000.00"))
+
+    def test_serpapi_rejects_wrong_date_and_malformed_context_before_selection(self):
+        payload = self.serp_payload(self.target)
+        wrong = self.serp_payload(self.target + timedelta(days=1))["best_flights"][0]
+        wrong["price"] = 1000
+        missing = copy.deepcopy(payload["best_flights"][0])
+        del missing["flights"][0]["departure_airport"]["time"]
+        bad = {"price": 500, "flights": [None]}
+        payload["best_flights"] += [wrong, missing, bad]
+        client = MagicMock()
+        client.get.return_value = self.response(payload)
+        result = fetch_serpapi_google_flights_quotes("ALA", "NQZ", self.target, "offline", client=client)
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["invalid_quotes"], 3)
+        self.assertEqual(result["cheapest"]["price"], Decimal("25000.00"))
+        payload["best_flights"] = [wrong, missing, bad]
+        client.get.return_value = self.response(payload)
+        result = fetch_serpapi_google_flights_quotes("ALA", "NQZ", self.target, "offline", client=client)
+        self.assertEqual(result["status"], "invalid_payload")
+        self.assertNotIn("cheapest", result)
+
+    def test_serpapi_search_time_is_stable_across_replayed_response(self):
+        timestamp = self.now.strftime("%Y-%m-%d %H:%M:%S UTC")
+        payload = self.serp_payload(self.target, {"created_at": timestamp})
+        with SessionLocal() as db:
+            rid = db.query(Route).filter_by(origin_iata="ALA", destination_iata="NQZ").one().id
+            db.query(Route).filter(Route.id != rid).update({Route.is_active: False})
+            db.commit()
+            with patch.object(settings, "SERPAPI_KEY", "offline"), patch.object(settings, "MAX_REQUESTS_PER_RUN", 1), patch(
+                "app.services.collector.build_fixed_cohort_dates", return_value=[self.target]
+            ), patch("httpx.Client.get", return_value=self.response(payload)) as get:
+                with patch("app.services.collector.utcnow_naive", return_value=self.now.replace(tzinfo=None) + timedelta(minutes=1)):
+                    first = run_automated_collection(db, mode="serpapi")
+                with patch("app.services.collector.utcnow_naive", return_value=self.now.replace(tzinfo=None) + timedelta(minutes=2)):
+                    second = run_automated_collection(db, mode="serpapi", force_serpapi=True)
+                self.assertEqual(get.call_count, 2)
+                self.assertNotIn("no_cache", get.call_args.kwargs["params"])
+            self.assertEqual((first["snapshots_saved"], second["duplicates_skipped"]), (1, 1))
+            row = db.query(PriceSnapshot).one()
+            self.assertEqual(row.source_found_at, self.now.replace(tzinfo=None))
+            self.assertEqual(row.seen_count, 2)
+            self.assertTrue(row.is_cached)
+
+    def test_serpapi_unknown_or_invalid_search_time_does_not_invent_freshness(self):
+        client = MagicMock()
+        for timestamp in (None, "broken", "2026-12-01T08:30:00"):
+            with self.subTest(timestamp=timestamp):
+                client.get.return_value = self.response(self.serp_payload(self.target, {"created_at": timestamp}))
+                result = fetch_serpapi_google_flights_quotes("ALA", "NQZ", self.target, "offline", client=client)
+                quote = normalize_and_validate_quote(result["cheapest"], self.target)
+                self.assertIsNone(quote["source_found_at"])
+                self.assertFalse(quote["is_fresh"])
+                self.assertTrue(quote["is_cached"])
+        future = self.now + timedelta(days=1)
+        client.get.return_value = self.response(self.serp_payload(self.target, {"created_at": future.isoformat()}))
+        result = fetch_serpapi_google_flights_quotes("ALA", "NQZ", self.target, "offline", client=client)
+        self.assertFalse(normalize_and_validate_quote(result["cheapest"], self.target)["is_fresh"])
+
+    def test_serpapi_unknown_time_replay_uses_existing_cache_episode(self):
+        client = MagicMock()
+        client.get.return_value = self.response(self.serp_payload(self.target))
+        raw = fetch_serpapi_google_flights_quotes("ALA", "NQZ", self.target, "offline", client=client)["cheapest"]
+        with SessionLocal() as db:
+            rid = db.query(Route).order_by(Route.id).first().id
+            now = self.now.replace(tzinfo=None)
+            with patch("app.services.collector.utcnow_naive", return_value=now):
+                first = _persist_quote_and_check_alerts(db, rid, raw, self.target)
+                db.commit()
+            with patch("app.services.collector.utcnow_naive", return_value=now + timedelta(minutes=10)):
+                second = _persist_quote_and_check_alerts(db, rid, raw, self.target)
+                db.commit()
+            self.assertTrue(first[0])
+            self.assertTrue(second[1])
+            row = db.query(PriceSnapshot).one()
+            self.assertEqual(row.seen_count, 2)
+            self.assertIsNone(row.source_found_at)
+            self.assertFalse(row.is_fresh)
+
+    def test_single_wrong_date_does_not_write_snapshot(self):
+        with SessionLocal() as db:
+            rid = db.query(Route).order_by(Route.id).first().id
+            db.query(Route).filter(Route.id != rid).update({Route.is_active: False})
+            db.commit()
+            with patch.object(settings, "TRAVELPAYOUTS_TOKEN", "offline"), patch.object(settings, "MAX_REQUESTS_PER_RUN", 1), patch(
+                "httpx.Client.get", return_value=self.response({"data": [self.tp_item(self.target + timedelta(days=1))]})
+            ):
+                result = collect_prices_for_active_routes(db, days_ahead=7)
+            self.assertEqual(result["status"], "failed")
+            self.assertEqual(result["error_count"], 1)
+            self.assertEqual(db.query(PriceSnapshot).count(), 0)
+
+    def test_analytics_falls_back_to_prior_median_for_impossible_estimate(self):
+        from app.services.analytics import _calculate_linear_prediction
+        self.assertEqual(_calculate_linear_prediction([20, 19], [50000, 20000], 18), 35000)
+        self.assertEqual(_calculate_linear_prediction([20, 19], [1, 10000000], 18), 5000000.5)
+        self.assertEqual(_calculate_linear_prediction([20, 19], [50000, 40000], 18), 30000)
+        with SessionLocal() as db:
+            rid = db.query(Route).order_by(Route.id).first().id
+            for days, price, minutes in ((20, 50000, 30), (19, 20000, 20), (18, 15000, 10)):
+                instant = self.now.replace(tzinfo=None) - timedelta(minutes=minutes)
+                db.add(PriceSnapshot(route_id=rid, departure_date=self.target, price_kzt=price,
+                    collected_at=instant, last_seen_at=instant, source_found_at=instant, is_fresh=True,
+                    days_before_departure=days))
+            db.commit()
+        with TestClient(app) as client:
+            result = client.get(f"/api/v1/routes/{rid}/analytics", params={"departure_date": self.target.isoformat()})
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(result.json()["expected_price_linear_kzt"], 35000)
+
+    def test_cli_failed_collection_returns_nonzero_and_preserves_summary(self):
+        summary_path = _TEST_TMPDIR / "failed_collection_summary.md"
+        with patch.object(settings, "TRAVELPAYOUTS_TOKEN", "offline"), patch.object(settings, "MAX_REQUESTS_PER_RUN", 1), patch(
+            "httpx.Client.get", return_value=httpx.Response(503, request=httpx.Request("GET", "https://example.invalid"))
+        ), contextlib.redirect_stdout(io.StringIO()) as out:
+            status = cli.main(["collect", "--mode", "travelpayouts", "--summary-markdown", str(summary_path)])
+        self.assertEqual(status, 1)
+        self.assertEqual(json.loads(out.getvalue())["status"], "failed")
+        self.assertIn("`failed`", summary_path.read_text(encoding="utf-8"))
+        with SessionLocal() as db:
+            self.assertEqual(db.query(CollectionRun).one().status, "failed")
+            self.assertEqual(db.query(PriceSnapshot).count(), 0)
+
+    def test_cli_partial_completed_and_intentional_skips_retain_zero_exit(self):
+        for status in ("partial", "completed", "skipped_no_token", "skipped_budget", "skipped_no_routes"):
+            with self.subTest(status=status), patch.object(cli, "cmd_collect", return_value={"status": status}), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cli.main(["collect"]), 0)
 
 
 if __name__ == "__main__":
