@@ -1,6 +1,20 @@
-# First pre-defense documentation
+# Airfare Monitoring KZ — Documentation Index
 
-> **December update:** the October checkpoint is preserved; see the [updated verification plan](VERIFICATION_PLAN.md#2-december-2026-verification-and-evaluation-addendum), [repair evidence](VERIFICATION_RESULTS.md#2-december-2026-backend-repair-evidence) and [risk update](PROJECT_PLAN.md#2-december-2026-risk-and-milestone-update).
+## Track B Governance & Iteration Documents (12 December 2026)
+
+| Document | Purpose | Related issue |
+| --- | --- | --- |
+| [CHARTER.md](CHARTER.md) | Project Charter, stakeholders, scope boundaries, success criteria (SC-1..SC-7), and Track B rules | [#1](https://github.com/Swoksaar0/airfare-monitoring-kz/issues/1), [#4](https://github.com/Swoksaar0/airfare-monitoring-kz/issues/4) |
+| [MVP.md](MVP.md) | Agreed MVP table (Must Have / Should Have / Won't Have), acceptance examples, and review gate | [#1](https://github.com/Swoksaar0/airfare-monitoring-kz/issues/1), [#4](https://github.com/Swoksaar0/airfare-monitoring-kz/issues/4) |
+| [PRIOR_WORK.md](PRIOR_WORK.md) | Iteration baseline (`993303b`), inventory, issue-to-PR lineage, and open risks | [#9](https://github.com/Swoksaar0/airfare-monitoring-kz/issues/9), [#16](https://github.com/Swoksaar0/airfare-monitoring-kz/issues/16) |
+| [neon-production-snapshot-2026-12-12.json](evidence/neon-production-snapshot-2026-12-12.json) | Redacted Neon `production` branch counts (`15,695` real rows, `0` demo rows), `collection_runs`, and verified `CHECK` constraints | [#10](https://github.com/Swoksaar0/airfare-monitoring-kz/issues/10), [#14](https://github.com/Swoksaar0/airfare-monitoring-kz/issues/14) |
+| [pull_request_template.md](../.github/pull_request_template.md) | Repository PR template enforcing issue links, QA records, rollback notes, and independent peer approval | [#8](https://github.com/Swoksaar0/airfare-monitoring-kz/issues/8) |
+
+---
+
+## First pre-defense documentation (historical checkpoint baseline)
+
+> **December update:** the October checkpoint is preserved below; see the [updated verification plan](VERIFICATION_PLAN.md#2-december-2026-verification-and-evaluation-addendum), [repair evidence](VERIFICATION_RESULTS.md#2-december-2026-backend-repair-evidence) and [risk update](PROJECT_PLAN.md#2-december-2026-risk-and-milestone-update).
 
 Prepared on 23 October 2026 for the 24 October checkpoint. All documents are drafts for review by both students and the supervisor. A document being present does not mean that its acceptance criteria or review have been completed.
 
@@ -38,6 +52,4 @@ See [BRANCH_WORKFLOW.md](BRANCH_WORKFLOW.md) for ownership and checkout instruct
 The review contains attributed literature findings and proposed project inferences. No completed interviews, supervisor approvals, native-device verification, student reading/peer review, or final acceptance are claimed.
 
 
-Verification updated on 24 October: Flutter has 17 passing checks; backend diagnostics record 6 PASS and 10 FAIL. See the linked results for limits and open defects #20–#22.
-
-The December material documents open backend candidate PRs #24–#26, not a merged release. Existing documentation and Flutter draft review gates remain.
+Verification updated on 12 December 2026: issues `#11`, `#13`, `#14`, `#20`, `#21`, `#22` and post-merge audit PR `#30` are integrated on `main` (`993303b`), with `68/68` backend unit/integration tests, `16/16` offline diagnostics, `7/7` Neon Function tests, and redacted Neon `production` database counts (`15,695` real rows, `0` demo rows) verified. Open items remain tracked in `#1`, `#2`, `#4`, `#6` / Draft PR `#19` (`mobile-app`), `#8`, `#15`, `#16`, FCM delivery, and PR `#31`.
