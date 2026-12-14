@@ -1,51 +1,51 @@
-# Airfare Monitoring KZ — Project Charter
+# Airfare Monitoring KZ: Project Charter
 
 **Development of a Mobile Application for Monitoring and Analyzing Airfare Dynamics on Domestic Routes in Kazakhstan**
 
-Astana IT University (AITU), BSc Software Engineering capstone. Track B, Engineering Governance & Zero-Defect Challenge (CLO1 and CLO3). Baseline **2026-12-12**. Scope review is open under [#1](https://github.com/Swoksaar0/airfare-monitoring-kz/issues/1) and [#4](https://github.com/Swoksaar0/airfare-monitoring-kz/issues/4).
+Astana IT University (AITU), BSc Software Engineering capstone. Team: Dinmukhammed (@Swoksaar0) and Bekbauly (@Bekbauly). Competition track: Track B, Engineering Governance and Zero-Defect Challenge (CLO1 and CLO3). This version reflects the project on 2026-12-12; the scope is under review in issues [#1](https://github.com/Swoksaar0/airfare-monitoring-kz/issues/1) and [#4](https://github.com/Swoksaar0/airfare-monitoring-kz/issues/4).
 
 ## Problem statement
 
-A traveler checking one departure repeatedly can mistake a cached fare or a quote for another date for a price change. We will test whether a history for one direction and one departure date, explicit freshness and a price alert help travelers decide when to check again. The need remains a hypothesis until the interviews in [#2](https://github.com/Swoksaar0/airfare-monitoring-kz/issues/2).
+Travelers who follow fares on domestic routes usually compare prices from different days by memory or by screenshots. When an Almaty–Astana quote looks cheaper than yesterday's, it is often unclear whether the price really fell, whether the quote is for a different departure date, or whether the site simply showed a cached offer.
+
+We want to find out whether a price history for one direction and one departure date, together with a clear freshness label and a price alert, helps travelers decide when to check again. Until we have spoken to 3–5 travelers (issue [#2](https://github.com/Swoksaar0/airfare-monitoring-kz/issues/2)), we treat this need as a hypothesis.
 
 ## Stakeholders
 
-The [README](https://github.com/Swoksaar0/airfare-monitoring-kz/blob/993303b28684694a8130f914e12448f02e234cf2/README.md) names the students and supervisor. The following influence assessments and engagement actions are proposed.
-
-| Stakeholder | Interest and influence | Engagement |
-| --- | --- | --- |
-| Senior Lecturer Arailym Zhanbolatkyzy Orazova | Supervisor and instructor, high | Review scope and methods. Log actual feedback in [#15](https://github.com/Swoksaar0/airfare-monitoring-kz/issues/15). |
-| Dinmukhammed (@Swoksaar0) | Product, Flutter, research and cloud infrastructure, high | Maintain scope and board, run demos and review backend changes. |
-| Bekbauly (@Bekbauly) | FastAPI, data, security and evaluation, high | Publish tests, audit data and review client changes. |
-| Domestic travelers | Understand the history of one trip, medium | Conduct 3–5 consented interviews and test how travelers read a cached quote. |
-| Travelpayouts and SerpApi | Provider coverage, semantics and quotas, high | Check source behavior, budgets and missing data. |
-| Peer reviewers and defense panel | Verifiable work, high | Inspect the [board](https://github.com/users/Swoksaar0/projects/2/views/1), review history and reproduce a check. |
+| Stakeholder | Interest | Influence | Engagement |
+| --- | --- | --- | --- |
+| Senior Lecturer Arailym Zhanbolatkyzy Orazova | Supervisor and instructor; reviews scope and methods | High | Checkpoint reviews; feedback is logged in issue #15. |
+| Dinmukhammed (@Swoksaar0) | Product, Flutter client, user research and cloud setup | High | Keeps the scope and board up to date, runs demos and reviews backend changes. |
+| Bekbauly (@Bekbauly) | FastAPI backend, data quality, security and evaluation | High | Maintains the tests, audits the data and reviews client changes. |
+| Domestic travelers | A price history for one trip that they can trust | Medium | 3–5 consented interviews, including how they read a cached quote. |
+| Travelpayouts and SerpApi | Their coverage, timestamps and quotas limit what we can show | High | We watch quotas and keep the source of every quote, even when fields are missing. |
+| Peer reviewers and defense panel | Work that can be checked | High | They can follow the [task board](https://github.com/users/Swoksaar0/projects/2/views/1), review history and rerun a test. |
 
 ## Objectives
 
-- **Academic.** Define a measurable release scope (CLO1) and prove individual delivery through issues, reviewed changes, reproducible checks and a frozen baseline (CLO3).
-- **Product.** Let Android users select a domestic direction and departure date, inspect one-way KZT observations, compare a verified quote with earlier fares and track a threshold.
+- **Academic.** Agree on a release scope with measurable criteria (CLO1) and show each student's contribution through issues, reviewed changes, repeatable tests and a fixed starting point (CLO3).
+- **Product.** An Android app in which a user picks a domestic route and departure date, sees the observed one-way prices in KZT, compares the latest verified quote with earlier fares and sets a price threshold.
 
 ## Scope
 
-**Included.** Twelve seeded directions, controlled collection, PostgreSQL, route/date history, freshness and uncertainty, prior median, Android integration, rule management and duplicate-safe delivery. Audit the dataset and evaluate candidates when eligible history permits.
+**In scope:** the 12 seeded directions, controlled price collection, PostgreSQL storage, history per route and date, freshness labels, the earlier median, Android integration, alert rules and push delivery without duplicates. A dataset audit and a price model are added only if we collect enough independent history.
 
-**Excluded.** Booking, payments, complete fare or baggage inventory, real-time guarantees, iOS release, “best day to buy” guarantees and unvalidated predictions in the UI. See the [MVP](MVP.md).
+**Out of scope:** booking and payments, complete fare or baggage coverage, real-time guarantees, an iOS release, "best day to buy" advice and any prediction shown in the app without validation. The reasons are explained in the [MVP](MVP.md).
 
 ## Success criteria
 
-These are proposed acceptance tests. The 120-second device window requires agreement. Save the date, inputs, expected and actual results, revision and reviewer for each test.
+Each criterion has a test. When we run it, we record the date, inputs, expected and actual result, the commit and the reviewer. The 120-second delivery window in SC-6 is our proposal and still needs to be agreed.
 
-| ID | Measurable acceptance condition | Evidence at kickoff |
+| ID | How we test it | Status on 2026-12-12 |
 | --- | --- | --- |
-| SC-1 | Obtain two dated approvals of one scope SHA, 3–5 anonymized interviews linked to decisions and one recorded supervisor decision. Leave zero scope decisions unresolved. | [#1](https://github.com/Swoksaar0/airfare-monitoring-kz/issues/1), [#2](https://github.com/Swoksaar0/airfare-monitoring-kz/issues/2), [#4](https://github.com/Swoksaar0/airfare-monitoring-kz/issues/4) and [#15](https://github.com/Swoksaar0/airfare-monitoring-kz/issues/15) remain open. |
-| SC-2 | Each student edits a card and authors a merged PR approved by the other. Require 100% in both audits below, zero direct pushes, WIP breaches, bypasses or open findings. | [Main protection](https://api.github.com/repos/Swoksaar0/airfare-monitoring-kz/branches/main) is off. The [baseline tree](https://github.com/Swoksaar0/airfare-monitoring-kz/tree/993303b28684694a8130f914e12448f02e234cf2/.github) lacks a PR template. [#8](https://github.com/Swoksaar0/airfare-monitoring-kz/issues/8) is open. |
-| SC-3 | Seed an empty store twice. Expect 12 then 0 additions. Match a dated Neon export to the [snapshot](PRIOR_WORK.md) with zero demo rows. Require 48/48 successful final outcomes for runs 1–48. | VT-01 passed. [48/48 runs](https://github.com/Swoksaar0/airfare-monitoring-kz/actions/workflows/collect_prices.yml) succeeded. Redacted dated Neon extract recorded in [neon-production-snapshot-2026-12-12.json](evidence/neon-production-snapshot-2026-12-12.json) (15,695 real rows, 0 demo rows; 48 runs: 39 completed, 9 partial, 0 failed). |
-| SC-4 | At [993303b](https://github.com/Swoksaar0/airfare-monitoring-kz/commit/993303b28684694a8130f914e12448f02e234cf2), pass 68/68 backend tests, 16/16 offline checks with zero provider calls and 7/7 dispatch tests. Apply the [MVP review gate](MVP.md) to changes. | Local reruns passed. [PR #30](https://github.com/Swoksaar0/airfare-monitoring-kz/pull/30) reports the first two suites. See [diagnostics](https://github.com/Swoksaar0/airfare-monitoring-kz/blob/993303b28684694a8130f914e12448f02e234cf2/docs/evidence/check_backend_current.py) and [dispatch tests](https://github.com/Swoksaar0/airfare-monitoring-kz/blob/993303b28684694a8130f914e12448f02e234cf2/functions/dispatch.test.ts). |
-| SC-5 | Match all three [fixture cases](https://github.com/Swoksaar0/airfare-monitoring-kz/blob/993303b28684694a8130f914e12448f02e234cf2/backend/tests/fixtures/issue21_mobile_contract.json). On Android, compare two future dates on one live route with the API. Require exact row IDs, prices and medians, with zero mixed dates. | [PR #19](https://github.com/Swoksaar0/airfare-monitoring-kz/pull/19) at [d14b0d8](https://github.com/Swoksaar0/airfare-monitoring-kz/commit/d14b0d8ae006b84e34b33470ba1b168849222057) passed 17/17 Flutter tests. Live Android checks remain open. |
-| SC-6 | Use a fresh, verified fare equal to a new active rule’s threshold on the same trip. Require one send and one device receipt within 120 seconds. Run the three negative cases in [MVP-6](MVP.md). | [State update](https://github.com/Swoksaar0/airfare-monitoring-kz/blob/993303b28684694a8130f914e12448f02e234cf2/backend/app/services/collector.py) passed VT-09a. Actual device delivery is open. |
-| SC-7 | Apply the screening rules below. Publish counts for every failed floor or a comparison on identical test cases. Require lower MAE than both baselines for UI review. | [PR #31](https://github.com/Swoksaar0/airfare-monitoring-kz/pull/31) assesses an older backup. The final audit and model comparison are pending. |
+| SC-1 | Both students approve the same revision of the charter and MVP, 3–5 anonymized interviews are linked to scope decisions, and the supervisor's decision is recorded. No scope questions are left open. | Open: issues #1, #2, #4 and #15 are not signed off yet. |
+| SC-2 | Each student edits board cards and authors at least one merged pull request approved by the other. Every newly closed issue traces to an approved pull request and a commit on main, with no direct pushes and no WIP-limit breaches. | Not met yet: main was not protected and there was no PR template (issue [#8](https://github.com/Swoksaar0/airfare-monitoring-kz/issues/8)). |
+| SC-3 | Seeding an empty database twice adds 12 routes, then none. A dated Neon export matches the counts in the [prior-work snapshot](PRIOR_WORK.md) with zero demo rows. Scheduled runs 1–48 all finish successfully. | Mostly met: the seed test passed, all 48 collection runs finished successfully on GitHub, and the dated Neon extract in [neon-production-snapshot-2026-12-12.json](evidence/neon-production-snapshot-2026-12-12.json) shows 15,695 real rows and no demo rows. In the database 39 of these runs are recorded as completed and 9 as partial (morning SerpApi slots with unpriced results); none failed. |
+| SC-4 | On commit 993303b, 68/68 backend tests, 16/16 offline checks without provider calls and 7/7 dispatch tests pass. Later changes go through the review checklist in the [MVP](MVP.md). | Met locally; [PR #30](https://github.com/Swoksaar0/airfare-monitoring-kz/pull/30) also reports the first two suites. |
+| SC-5 | The app reproduces the three [test fixture](https://github.com/Swoksaar0/airfare-monitoring-kz/blob/993303b28684694a8130f914e12448f02e234cf2/backend/tests/fixtures/issue21_mobile_contract.json) cases exactly, and on Android two future dates on one live route match the API with no dates mixed up. | Partly met: PR #19 passes 17/17 Flutter tests; the Android check is still open. |
+| SC-6 | A fresh, verified fare equal to the threshold of a new active rule produces one send and one device receipt within 120 seconds. The negative cases in MVP-6 produce nothing. | Open: the backend records one state update and none on replay, but delivery to a device is not tested. |
+| SC-7 | We apply the data thresholds below. A model can appear in the app only if its mean absolute error is lower than both baselines on the same test cases. | Open: [PR #31](https://github.com/Swoksaar0/airfare-monitoring-kz/pull/31) analyzes an older backup; no model results yet. |
 
-**Track B audit.** From [993303b](https://github.com/Swoksaar0/airfare-monitoring-kz/commit/993303b28684694a8130f914e12448f02e234cf2) exclusive through the candidate, divide complete criterion → Done issue → independently approved PR → reachable SHA → QA chains by all newly Done issues. Count each issue once and reconcile PR cards separately. Divide main updates matched to approved, issue-linked PRs by all main updates. Require 100% for both. Empty sets remain unassessed. Limit active work to one task per student and review to one item per reviewer. Log each move. Retain the rules, template, activity log and signed peer audit under [#8](https://github.com/Swoksaar0/airfare-monitoring-kz/issues/8) and [#16](https://github.com/Swoksaar0/airfare-monitoring-kz/issues/16).
+**Track B audit.** From commit 993303b onwards we will check two things: that every newly closed issue has a complete chain of criterion, approved pull request, commit on main and QA record, and that every update to main came through an approved, issue-linked pull request. Both have to reach 100%. Each student works on one task at a time and reviews one item at a time, and every card move is logged. The branch rules, PR template, activity log and our peer audit are kept under issues #8 and #16.
 
-**Evaluation.** Follow the [verification plan](https://github.com/Swoksaar0/airfare-monitoring-kz/blob/993303b28684694a8130f914e12448f02e234cf2/docs/VERIFICATION_PLAN.md). Screen for ≥30 collection days, ≥100 independent labeled pairs and ≥10 cases per reported group in each validation and test set. Split UTC days 60/20/20. Exclude demo data, repeated observations and cutoff-crossing pairs. Report N, coverage, MAE and RMSE in KZT. A failed floor requires counts and descriptive results only for the affected scope. Keep predictions out of the UI unless test MAE beats both persistence and the prior-only median on the same cases.
+**Price model.** Following the [verification plan](https://github.com/Swoksaar0/airfare-monitoring-kz/blob/993303b28684694a8130f914e12448f02e234cf2/docs/VERIFICATION_PLAN.md), we train a model only with at least 30 days of collection, at least 100 independent labeled pairs and at least 10 cases per reported group in the validation and test sets. The data is split by UTC day in time order (60/20/20), without demo rows, repeated observations or pairs that cross a cutoff. We report N, coverage, MAE and RMSE in KZT. If the data falls short, we publish the counts and keep descriptive results only; if the model does not beat both the last observed price and the earlier median, it stays out of the app.

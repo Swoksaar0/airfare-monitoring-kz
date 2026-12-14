@@ -36,6 +36,11 @@
     "real_rows": 15695,
     "demo_rows": 0
   },
+  "field_notes": {
+    "cached_rows": "Count of rows with price_snapshots.is_cached = true (provider responses that may be served from a provider cache). For serpapi_google_flights, PR #30 (commit 6f5a1d2, 2026-12-03) switched is_cached from false to true because SerpApi permits cached responses.",
+    "fresh_rows": "Count of rows with price_snapshots.is_fresh = true, set at normalization time by _source_time_is_fresh in backend/app/services/collector.py when source_found_at is non-null and within CACHE_FRESHNESS_HOURS (48h) of collected_at.",
+    "overlap": "cached_rows and fresh_rows are independent boolean counts from separate COUNT(*) FILTER clauses and overlap by definition; they are not mutually exclusive partitions of row_count. Post-PR #30 serpapi_google_flights rows commonly have both is_cached = true and is_fresh = true (source_found_at from search_metadata.created_at), so 72 + 88 > 112. Travelpayouts monthly calendar responses have no source_found_at timestamp, so is_fresh = false for all 15,583 rows."
+  },
   "collection_runs_by_status": [
     {
       "status": "completed",
