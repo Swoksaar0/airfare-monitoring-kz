@@ -1,0 +1,175 @@
+{
+  "captured_at_utc": "2026-12-12T09:32:34.651535Z",
+  "repository_baseline_sha": "993303b28684694a8130f914e12448f02e234cf2",
+  "environment": {
+    "provider": "Neon PostgreSQL",
+    "branch_name": "production",
+    "region": "aws-eu-central-1",
+    "redaction_note": "Connection strings, endpoint hostnames, credentials, and internal tokens are intentionally excluded."
+  },
+  "routes": {
+    "total": 12,
+    "active": 12
+  },
+  "price_snapshots_by_provider": [
+    {
+      "provider": "serpapi_google_flights",
+      "is_demo": false,
+      "row_count": 112,
+      "cached_rows": 72,
+      "fresh_rows": 88,
+      "first_collected_at_utc": "2026-11-29T22:52:42.761517Z",
+      "last_collected_at_utc": "2026-12-12T04:24:14.404180Z"
+    },
+    {
+      "provider": "travelpayouts",
+      "is_demo": false,
+      "row_count": 15583,
+      "cached_rows": 15583,
+      "fresh_rows": 0,
+      "first_collected_at_utc": "2026-11-29T22:48:11.768915Z",
+      "last_collected_at_utc": "2026-12-12T04:23:28.208748Z"
+    }
+  ],
+  "price_snapshots_totals": {
+    "total_rows": 15695,
+    "real_rows": 15695,
+    "demo_rows": 0
+  },
+  "field_notes": {
+    "cached_rows": "Count of rows with price_snapshots.is_cached = true (provider responses that may be served from a provider cache). For serpapi_google_flights, PR #30 (commit 6f5a1d2, 2026-12-03) switched is_cached from false to true because SerpApi permits cached responses.",
+    "fresh_rows": "Count of rows with price_snapshots.is_fresh = true, set at normalization time by _source_time_is_fresh in backend/app/services/collector.py when source_found_at is non-null and within CACHE_FRESHNESS_HOURS (48h) of collected_at.",
+    "overlap": "cached_rows and fresh_rows are independent boolean counts from separate COUNT(*) FILTER clauses and overlap by definition; they are not mutually exclusive partitions of row_count. Post-PR #30 serpapi_google_flights rows commonly have both is_cached = true and is_fresh = true (source_found_at from search_metadata.created_at), so 72 + 88 > 112. Travelpayouts monthly calendar responses have no source_found_at timestamp, so is_fresh = false for all 15,583 rows."
+  },
+  "collection_runs_by_status": [
+    {
+      "status": "completed",
+      "run_count": 39,
+      "total_snapshots_saved": 14110,
+      "total_error_count": 0,
+      "first_run_utc": "2026-11-29T22:48:11.486976Z",
+      "last_run_utc": "2026-12-11T22:23:30.009320Z"
+    },
+    {
+      "status": "partial",
+      "run_count": 9,
+      "total_snapshots_saved": 1585,
+      "total_error_count": 294,
+      "first_run_utc": "2026-12-04T04:23:28.209425Z",
+      "last_run_utc": "2026-12-12T04:23:26.413697Z",
+      "explanation": "Morning 04:23 UTC (09:23 Asia/Almaty) SerpApi runs after PR #30 save all 8/8 anchor quotes while counting unpriced Google Flights other_flights items as invalid prices."
+    },
+    {
+      "status": "failed",
+      "run_count": 0,
+      "total_snapshots_saved": 0,
+      "total_error_count": 0
+    }
+  ],
+  "collection_runs_totals": {
+    "total_runs": 48,
+    "failed_runs": 0,
+    "total_snapshots_saved": 15695
+  },
+  "migrations_verified": {
+    "scripts": [
+      "backend/migrations/001_issue20_price_integrity.sql",
+      "backend/migrations/002_issue20_alert_integrity.sql"
+    ],
+    "pre_migration_backup_label": "pre-issue20-migrations-2026-12-03",
+    "check_constraints": [
+      {
+        "table_name": "price_alerts",
+        "constraint_name": "ck_alert_last_price_kzt",
+        "constraint_type": "c",
+        "definition": "CHECK (((last_notified_price_kzt IS NULL) OR ((last_notified_price_kzt >= 0.01) AND (last_notified_price_kzt <= 10000000.00))))"
+      },
+      {
+        "table_name": "price_alerts",
+        "constraint_name": "ck_alert_threshold_kzt",
+        "constraint_type": "c",
+        "definition": "CHECK (((threshold_kzt >= 0.01) AND (threshold_kzt <= 9999999999.99)))"
+      },
+      {
+        "table_name": "price_snapshots",
+        "constraint_name": "ck_snapshot_currency",
+        "constraint_type": "c",
+        "definition": "CHECK (((currency)::text = 'KZT'::text))"
+      },
+      {
+        "table_name": "price_snapshots",
+        "constraint_name": "ck_snapshot_price_kzt",
+        "constraint_type": "c",
+        "definition": "CHECK (((price_kzt >= 0.01) AND (price_kzt <= 10000000.00)))"
+      }
+    ],
+    "column_types_verified": [
+      {
+        "table_name": "price_alerts",
+        "column_name": "last_notified_price_kzt",
+        "data_type": "numeric(12,2)",
+        "is_nullable": true
+      },
+      {
+        "table_name": "price_alerts",
+        "column_name": "threshold_kzt",
+        "data_type": "numeric(12,2)",
+        "is_nullable": false
+      },
+      {
+        "table_name": "price_snapshots",
+        "column_name": "currency",
+        "data_type": "character varying",
+        "is_nullable": false
+      },
+      {
+        "table_name": "price_snapshots",
+        "column_name": "is_cached",
+        "data_type": "boolean",
+        "is_nullable": false
+      },
+      {
+        "table_name": "price_snapshots",
+        "column_name": "is_demo",
+        "data_type": "boolean",
+        "is_nullable": false
+      },
+      {
+        "table_name": "price_snapshots",
+        "column_name": "is_fresh",
+        "data_type": "boolean",
+        "is_nullable": false
+      },
+      {
+        "table_name": "price_snapshots",
+        "column_name": "observation_key",
+        "data_type": "character varying",
+        "is_nullable": true
+      },
+      {
+        "table_name": "price_snapshots",
+        "column_name": "price_kzt",
+        "data_type": "numeric(12,2)",
+        "is_nullable": false
+      },
+      {
+        "table_name": "price_snapshots",
+        "column_name": "provider",
+        "data_type": "character varying",
+        "is_nullable": false
+      },
+      {
+        "table_name": "price_snapshots",
+        "column_name": "source_found_at",
+        "data_type": "timestamp without time zone",
+        "is_nullable": true
+      }
+    ]
+  },
+  "sql_queries_executed": {
+    "price_snapshots_by_provider": "SELECT NOW() AT TIME ZONE 'UTC' AS snapshot_utc, (SELECT COUNT(*) FROM routes) AS routes_total, (SELECT COUNT(*) FROM routes WHERE is_active = true) AS routes_active, provider, is_demo, COUNT(*) AS row_count, COUNT(*) FILTER (WHERE is_cached = true) AS cached_rows, COUNT(*) FILTER (WHERE is_fresh = true) AS fresh_rows, MIN(collected_at) AS first_collected_at_utc, MAX(collected_at) AS last_collected_at_utc FROM price_snapshots GROUP BY provider, is_demo ORDER BY provider, is_demo;",
+    "collection_runs_by_status": "SELECT status, COUNT(*) AS run_count, MIN(started_at) AS first_run_utc, MAX(started_at) AS last_run_utc, SUM(snapshots_saved) AS total_snapshots_saved, SUM(error_count) AS total_error_count FROM collection_runs GROUP BY status ORDER BY status;",
+    "check_constraints": "SELECT conrelid::regclass::text AS table_name, conname AS constraint_name, contype AS constraint_type, pg_get_constraintdef(oid) AS definition FROM pg_constraint WHERE conrelid IN ('price_snapshots'::regclass, 'price_alerts'::regclass) AND contype IN ('c', 'u') ORDER BY table_name, conname;",
+    "column_types": "SELECT table_name, column_name, data_type, numeric_precision, numeric_scale, is_nullable FROM information_schema.columns WHERE table_schema = 'public' AND ((table_name = 'price_snapshots' AND column_name IN ('price_kzt', 'currency', 'provider', 'is_demo', 'is_cached', 'is_fresh', 'observation_key', 'source_found_at')) OR (table_name = 'price_alerts' AND column_name IN ('threshold_kzt', 'last_notified_price_kzt'))) ORDER BY table_name, column_name;"
+  }
+}
