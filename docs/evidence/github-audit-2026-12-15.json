@@ -1,0 +1,219 @@
+{
+  "snapshot_date_utc": "2026-12-15T12:15:51.247000+00:00",
+  "repository": "https://github.com/Swoksaar0/airfare-monitoring-kz",
+  "baseline_sha": "993303b28684694a8130f914e12448f02e234cf2",
+  "main_branch": {
+    "head_sha": "e813b68df62891e0a5c035aa996151979c1a0df5",
+    "protected": true,
+    "rules_on_main": [
+      {
+        "type": "deletion",
+        "ruleset_source_type": "Repository",
+        "ruleset_source": "Swoksaar0/airfare-monitoring-kz",
+        "ruleset_id": 29357198
+      },
+      {
+        "type": "non_fast_forward",
+        "ruleset_source_type": "Repository",
+        "ruleset_source": "Swoksaar0/airfare-monitoring-kz",
+        "ruleset_id": 29357198
+      },
+      {
+        "type": "pull_request",
+        "parameters": {
+          "required_approving_review_count": 1,
+          "dismiss_stale_reviews_on_push": true,
+          "required_reviewers": [],
+          "require_code_owner_review": false,
+          "require_last_push_approval": false,
+          "required_review_thread_resolution": true,
+          "require_extra_approval_for_unattributed_changes": true,
+          "allowed_merge_methods": [
+            "merge",
+            "squash",
+            "rebase"
+          ]
+        },
+        "ruleset_source_type": "Repository",
+        "ruleset_source": "Swoksaar0/airfare-monitoring-kz",
+        "ruleset_id": 29357198
+      }
+    ],
+    "pr_template_present": true,
+    "pr_template_sha": "1d24cad1fa666cee7c1769a0f8a5930cf620e5a2"
+  },
+  "commits_since_baseline": [
+    {
+      "sha": "b1311b07dee6608b2ca60acdc9c92b5bcca328fb",
+      "message": "docs: add Track B charter, MVP, prior-work, PR template, and Neon evidence (Refs #1, #4, #8, #9, #16)",
+      "author": "Swoksaar0",
+      "parents": [
+        "993303b28684694a8130f914e12448f02e234cf2"
+      ]
+    },
+    {
+      "sha": "0900e91d7237180df90f8b1062e3d028792984b5",
+      "message": "docs: rewrite charter, MVP and prior-work snapshot; clarify Neon fields (Refs #1, #4, #16)",
+      "author": "Swoksaar0",
+      "parents": [
+        "b1311b07dee6608b2ca60acdc9c92b5bcca328fb"
+      ]
+    },
+    {
+      "sha": "0d77cac6514b040ab5b4ee8475439f236157f713",
+      "message": "Merge pull request #32 from Swoksaar0/docs/track-b-governance-setup",
+      "author": "Swoksaar0",
+      "parents": [
+        "993303b28684694a8130f914e12448f02e234cf2",
+        "0900e91d7237180df90f8b1062e3d028792984b5"
+      ]
+    },
+    {
+      "sha": "92ba6d98a0c8084f4c21bd9bfc5ba8c8551cfce5",
+      "message": "docs: fix web links in PRIOR_WORK and reference #35 (Refs #16, #35)",
+      "author": "Bekbauly",
+      "parents": [
+        "0d77cac6514b040ab5b4ee8475439f236157f713"
+      ]
+    },
+    {
+      "sha": "62b496eeb10fabc61acb1e14aadb29a16311c53e",
+      "message": "Merge pull request #36 from Swoksaar0/docs/issue-16-35-prior-work-links",
+      "author": "Swoksaar0",
+      "parents": [
+        "0d77cac6514b040ab5b4ee8475439f236157f713",
+        "92ba6d98a0c8084f4c21bd9bfc5ba8c8551cfce5"
+      ]
+    },
+    {
+      "sha": "8a8bc52b49258d5a4ad83f3f551934303a7ad2a0",
+      "message": "docs(governance): sync charter and MVP with ruleset and board controls (#8)",
+      "author": "Swoksaar0",
+      "parents": [
+        "62b496eeb10fabc61acb1e14aadb29a16311c53e"
+      ]
+    },
+    {
+      "sha": "e813b68df62891e0a5c035aa996151979c1a0df5",
+      "message": "Merge pull request #37 from Swoksaar0/docs/issue-8-sync-governance",
+      "author": "Bekbauly",
+      "parents": [
+        "62b496eeb10fabc61acb1e14aadb29a16311c53e",
+        "8a8bc52b49258d5a4ad83f3f551934303a7ad2a0"
+      ]
+    }
+  ],
+  "post_baseline_prs": [
+    {
+      "number": 37,
+      "title": "docs(governance): sync charter and MVP with ruleset and board controls (#8)",
+      "state": "closed",
+      "author": "Swoksaar0",
+      "merged_at": "2026-12-15T12:14:16Z",
+      "merge_commit_sha": "e813b68df62891e0a5c035aa996151979c1a0df5",
+      "approved_by": [
+        "Bekbauly"
+      ],
+      "url": "https://github.com/Swoksaar0/airfare-monitoring-kz/pull/37"
+    },
+    {
+      "number": 36,
+      "title": "docs: fix GitHub web links in PRIOR_WORK and link #35 (Refs #16, #35)",
+      "state": "closed",
+      "author": "Bekbauly",
+      "merged_at": "2026-12-15T08:23:37Z",
+      "merge_commit_sha": "62b496eeb10fabc61acb1e14aadb29a16311c53e",
+      "approved_by": [
+        "Swoksaar0"
+      ],
+      "url": "https://github.com/Swoksaar0/airfare-monitoring-kz/pull/36"
+    },
+    {
+      "number": 32,
+      "title": "docs: Track B governance setup — Charter, MVP, PR template, README & Neon evidence (Refs #1, #4, #8, #9, #16)",
+      "state": "closed",
+      "author": "Swoksaar0",
+      "merged_at": "2026-12-14T08:33:17Z",
+      "merge_commit_sha": "0d77cac6514b040ab5b4ee8475439f236157f713",
+      "approved_by": [
+        "Bekbauly"
+      ],
+      "url": "https://github.com/Swoksaar0/airfare-monitoring-kz/pull/32"
+    },
+    {
+      "number": 31,
+      "title": "Add read-only dataset quality audit tool (#35)",
+      "state": "open",
+      "author": "Bekbauly",
+      "merged_at": null,
+      "merge_commit_sha": "1da3ef46c3dd4d66bcaf17d883605ca109ffeb27",
+      "approved_by": [],
+      "url": "https://github.com/Swoksaar0/airfare-monitoring-kz/pull/31"
+    }
+  ],
+  "closed_issues": [
+    {
+      "number": 22,
+      "title": "Protect collection and validate alert route and departure date",
+      "closed_at": "2026-12-03T10:26:22Z",
+      "assignees": [
+        "Bekbauly"
+      ],
+      "url": "https://github.com/Swoksaar0/airfare-monitoring-kz/issues/22"
+    },
+    {
+      "number": 21,
+      "title": "Isolate departure-date history and deduplicate source observations",
+      "closed_at": "2026-12-03T10:26:20Z",
+      "assignees": [
+        "Bekbauly"
+      ],
+      "url": "https://github.com/Swoksaar0/airfare-monitoring-kz/issues/21"
+    },
+    {
+      "number": 20,
+      "title": "Prevent fabricated market prices and correct source-time validation",
+      "closed_at": "2026-12-03T10:26:17Z",
+      "assignees": [
+        "Bekbauly"
+      ],
+      "url": "https://github.com/Swoksaar0/airfare-monitoring-kz/issues/20"
+    },
+    {
+      "number": 14,
+      "title": "Prepare the verification and evaluation plan",
+      "closed_at": "2026-12-03T10:26:15Z",
+      "assignees": [
+        "Bekbauly"
+      ],
+      "url": "https://github.com/Swoksaar0/airfare-monitoring-kz/issues/14"
+    },
+    {
+      "number": 13,
+      "title": "Review literature on data collection and airfare analysis",
+      "closed_at": "2026-12-03T10:26:12Z",
+      "assignees": [
+        "Bekbauly"
+      ],
+      "url": "https://github.com/Swoksaar0/airfare-monitoring-kz/issues/13"
+    },
+    {
+      "number": 11,
+      "title": "Compare technologies and justify the selected stack",
+      "closed_at": "2026-12-03T10:26:09Z",
+      "assignees": [
+        "Bekbauly"
+      ],
+      "url": "https://github.com/Swoksaar0/airfare-monitoring-kz/issues/11"
+    },
+    {
+      "number": 8,
+      "title": "Organize the project plan and GitHub Projects board",
+      "closed_at": "2026-12-15T12:14:17Z",
+      "assignees": [
+        "Swoksaar0"
+      ],
+      "url": "https://github.com/Swoksaar0/airfare-monitoring-kz/issues/8"
+    }
+  ]
+}
